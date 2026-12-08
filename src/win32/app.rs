@@ -1,0 +1,1497 @@
+use crate::config::{
+    config_file_path, load_or_create_config, same_windows_exe_path, save_config, AutoHideMode,
+    DockConfig, PinnedApp, TaskbarMode, ThemeMode,
+};
+use crate::layout::{ComputedLayout, DockAnimator, RectF};
+use crate::model::{
+    merge_dock_items, normalize_app_key, DockItem, DockItemKind, IconImage, MergeOptions,
+    UtilIconSet,
+};
+use crate::renderer::{render_dock_frame, ThemePalette};
+use crate::weather::{ClockSnapshot, WeatherCondition, WeatherInfo, WeatherUnit};
+use crate::win32::dpi::{enable_per_monitor_v2_dpi, select_monitor, MonitorInfo};
+use crate::win32::icons::{load_recycle_bin_icon, IconCache};
+use crate::win32::startup::{
+    install_self_and_relaunch, is_running_from_canonical_install, is_startup_enabled,
+    set_startup_enabled, sync_startup_path_if_enabled,
+};
+use crate::win32::taskbar::{
+    apply_taskbar_mode, enforce_hidden_taskbar_if_needed, install_panic_restore_hook,
+    is_windows_taskbar_autohide, restore_taskbar_if_hidden,
+};
+use crate::win32::text::GdiPlusText;
+use crate::win32::tray::{
+    show_app_context_menu, show_bluetooth_context_menu, show_clock_context_menu,
+    show_main_dock_menu, show_start_context_menu, show_taskbar_toggle_context_menu,
+    show_utility_open_menu, show_weather_context_menu, TrayManager, CMD_AUTOHIDE_ALWAYS,
+    CMD_AUTOHIDE_NEVER, CMD_AUTOHIDE_SMART, CMD_BT_CAST, CMD_BT_QUICK_SETTINGS, CMD_BT_SETTINGS,
+    CMD_BT_SOUND, CMD_BT_WIFI, CMD_CLOCK_CALENDAR, CMD_CLOCK_SETTINGS, CMD_EXIT,
+    CMD_INSTALL_CANONICAL, CMD_ITEM_ACTIVATE_OR_LAUNCH, CMD_ITEM_CLOSE_WINDOWS,
+    CMD_ITEM_FOCUS_WINDOW_BASE, CMD_ITEM_NEW_WINDOW, CMD_ITEM_TOGGLE_PIN, CMD_MONITOR_AUTO,
+    CMD_MONITOR_BASE, CMD_OPEN_CONFIG, CMD_OPEN_WIN_TASKBAR_SETTINGS, CMD_REFRESH_WEATHER,
+    CMD_RELOAD_CONFIG, CMD_START_LOCK, CMD_START_OPEN, CMD_START_QUICK_SETTINGS, CMD_START_TASKMGR,
+    CMD_START_WIN_SETTINGS, CMD_TASKBAR_COEXIST, CMD_TASKBAR_HIDE, CMD_TASKBAR_HIDE_ALL,
+    CMD_TASKBAR_RECLAIM_AREA, CMD_TB_OPEN_SETTINGS, CMD_TB_TOGGLE_ALL_MON, CMD_TB_TOGGLE_NOW,
+    CMD_THEME_AUTO, CMD_THEME_DARK, CMD_THEME_LIGHT, CMD_TOGGLE_BLUETOOTH_BTN,
+    CMD_TOGGLE_CLOCK_WIDGET, CMD_TOGGLE_STARTUP, CMD_TOGGLE_START_BTN, CMD_TOGGLE_TASKBAR_BTN,
+    CMD_TOGGLE_WEATHER_WIDGET, CMD_WEATHER_OPEN_APP, CMD_WEATHER_REFRESH_NOW, CMD_WEATHER_UNIT_C,
+    CMD_WEATHER_UNIT_F, WM_APP_TRAY,
+};
+use crate::win32::weather::{
+    query_local_clock, spawn_weather_refresh, WM_APP_WEATHER_UPDATED,
+};
+use crate::win32::windows::{
+    activate_or_toggle_app, close_app_windows, enumerate_running_apps, focus_specific_window,
+    is_foreground_overlapping_dock, launch_app, lock_workstation, open_bluetooth_settings,
+    open_cast_connect, open_datetime_settings, open_notification_calendar, open_quick_settings,
+    open_recycle_bin, open_sound_settings, open_start_menu, open_task_manager, open_weather_app,
+    open_wifi_settings, open_windows_settings, open_windows_taskbar_settings, toggle_show_desktop,
+    WinEventWatcher, WM_APP_REFRESH_WINDOWS,
+};
+use crate::win32::{from_wide_slice, to_wide, OwnedHandle, OwnedHbitmap, OwnedHdc, OwnedScreenDc};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::path::Path;
+use std::ptr::{null, null_mut};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use windows_sys::Win32::Foundation::{
+    GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, GetDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW,
+    SetProcessWorkingSetSize, WaitForSingleObject, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+};
+use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
+use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
+    GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, KillTimer, LoadCursorW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, TranslateMessage, UpdateLayeredWindow, CREATESTRUCTW,
+    GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, ULW_ALPHA, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_VISIBLE,
+};
+
+const TIMER_ANIMATION: usize = 1;
+const TIMER_WATCHDOG: usize = 2;
+const TIMER_DEBOUNCE_REFRESH: usize = 3;
+const TIMER_TRIM_RAM: usize = 4;
+const TIMER_CLOCK: usize = 5;
+const TIMER_WEATHER_INITIAL: usize = 6;
+const TIMER_WEATHER_POLL: usize = 7;
+
+fn lo_i16(lparam: isize) -> i32 {
+    (lparam & 0xFFFF) as i16 as i32
+}
+
+fn hi_i16(lparam: isize) -> i32 {
+    ((lparam >> 16) & 0xFFFF) as i16 as i32
+}
+
+struct LayeredSurface {
+    mem_dc: OwnedHdc,
+    _bmp: OwnedHbitmap,
+    old_obj: *mut c_void,
+    bits: *mut u32,
+    width: u32,
+    height: u32,
+}
+
+impl LayeredSurface {
+    fn new(width: u32, height: u32) -> Option<Self> {
+        let w = width.max(1);
+        let h = height.max(1);
+        unsafe {
+            let screen_dc = OwnedScreenDc(GetDC(null_mut()));
+            let mem_dc = OwnedHdc(CreateCompatibleDC(screen_dc.0));
+            if mem_dc.0.is_null() {
+                return None;
+            }
+
+            let mut bmi: BITMAPINFO = zeroed();
+            bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w as i32;
+            bmi.bmiHeader.biHeight = -(h as i32); // top-down DIB
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+
+            let mut bits_ptr: *mut c_void = null_mut();
+            let bmp = OwnedHbitmap(CreateDIBSection(
+                screen_dc.0,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits_ptr,
+                null_mut(),
+                0,
+            ));
+            if bmp.0.is_null() || bits_ptr.is_null() {
+                return None;
+            }
+
+            let old_obj = SelectObject(mem_dc.0, bmp.0 as _);
+            Some(Self {
+                mem_dc,
+                _bmp: bmp,
+                old_obj,
+                bits: bits_ptr as *mut u32,
+                width: w,
+                height: h,
+            })
+        }
+    }
+
+    fn pixels_mut(&mut self) -> &mut [u32] {
+        unsafe { std::slice::from_raw_parts_mut(self.bits, (self.width * self.height) as usize) }
+    }
+
+    fn present(&self, hwnd: HWND, win_x: i32, win_y: i32) {
+        unsafe {
+            let screen_dc = OwnedScreenDc(GetDC(null_mut()));
+            let pt_dst = POINT { x: win_x, y: win_y };
+            let size = SIZE {
+                cx: self.width as i32,
+                cy: self.height as i32,
+            };
+            let pt_src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            UpdateLayeredWindow(
+                hwnd,
+                screen_dc.0,
+                &pt_dst,
+                &size,
+                self.mem_dc.0,
+                &pt_src,
+                0,
+                &blend,
+                ULW_ALPHA,
+            );
+        }
+    }
+}
+
+impl Drop for LayeredSurface {
+    fn drop(&mut self) {
+        if !self.mem_dc.0.is_null() && !self.old_obj.is_null() {
+            unsafe {
+                SelectObject(self.mem_dc.0, self.old_obj);
+            }
+        }
+    }
+}
+
+fn is_windows_light_theme() -> bool {
+    unsafe {
+        let mut hkey: HKEY = null_mut();
+        let subkey =
+            to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return false;
+        }
+        let val_name = to_wide("AppsUseLightTheme");
+        let mut val: u32 = 0;
+        let mut val_type: u32 = 0;
+        let mut size: u32 = size_of::<u32>() as u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            null_mut(),
+            &mut val_type,
+            &mut val as *mut _ as *mut u8,
+            &mut size,
+        );
+        RegCloseKey(hkey);
+        ok == 0 && val_type == REG_DWORD && val != 0
+    }
+}
+
+fn resolve_palette(mode: ThemeMode) -> ThemePalette {
+    match mode {
+        ThemeMode::Dark => ThemePalette::dark(),
+        ThemeMode::Light => ThemePalette::light(),
+        ThemeMode::Auto => {
+            if is_windows_light_theme() {
+                ThemePalette::light()
+            } else {
+                ThemePalette::dark()
+            }
+        }
+    }
+}
+
+fn dock_reserved_height_px(cfg: &DockConfig, dpi_scale: f32) -> i32 {
+    ((cfg.icon_size + cfg.bottom_margin + cfg.pill_padding_y * 1.5 + 10.0) * dpi_scale).round()
+        as i32
+}
+
+struct DockApp {
+    hwnd: HWND,
+    cfg: DockConfig,
+    palette: ThemePalette,
+    monitor: MonitorInfo,
+    monitors: Vec<MonitorInfo>,
+    win_x: i32,
+    win_y: i32,
+    anchor_bottom: i32,
+    canvas_w: u32,
+    canvas_h: u32,
+    surface: Option<LayeredSurface>,
+    icon_cache: IconCache,
+    pinned_icons: HashMap<String, Arc<IconImage>>,
+    util_icons: UtilIconSet,
+    weather_shared: Arc<Mutex<WeatherInfo>>,
+    weather_snapshot: WeatherInfo,
+    weather_icon_cache: (WeatherCondition, Arc<IconImage>),
+    clock_snapshot: ClockSnapshot,
+    items: Vec<DockItem>,
+    animator: DockAnimator,
+    last_layout: Option<ComputedLayout>,
+    last_frame: Instant,
+    tracking_mouse: bool,
+    anim_timer_active: bool,
+    watchdog_active: bool,
+    taskbar_created_msg: u32,
+    tray: Option<TrayManager>,
+    _watcher: Option<WinEventWatcher>,
+    text: GdiPlusText,
+}
+
+impl DockApp {
+    fn new(
+        cfg: DockConfig,
+        monitor: MonitorInfo,
+        monitors: Vec<MonitorInfo>,
+        taskbar_created_msg: u32,
+    ) -> Self {
+        let (win_x, win_y, anchor_bottom, canvas_w, canvas_h) =
+            Self::compute_window_bounds(&cfg, &monitor);
+        let palette = resolve_palette(cfg.theme);
+
+        let mut util_icons = UtilIconSet::default();
+        util_icons.trash = load_recycle_bin_icon();
+
+        let weather_snapshot = WeatherInfo::loading();
+        let weather_icon_cache = (
+            weather_snapshot.condition,
+            Arc::new(IconImage::weather_tile_icon(64, weather_snapshot.condition)),
+        );
+        let weather_shared = Arc::new(Mutex::new(weather_snapshot.clone()));
+        let clock_snapshot = query_local_clock();
+
+        let mut app = Self {
+            hwnd: null_mut(),
+            cfg,
+            palette,
+            monitor,
+            monitors,
+            win_x,
+            win_y,
+            anchor_bottom,
+            canvas_w,
+            canvas_h,
+            surface: LayeredSurface::new(canvas_w, canvas_h),
+            icon_cache: IconCache::new(),
+            pinned_icons: HashMap::new(),
+            util_icons,
+            weather_shared,
+            weather_snapshot,
+            weather_icon_cache,
+            clock_snapshot,
+            items: Vec::new(),
+            animator: DockAnimator::new(),
+            last_layout: None,
+            last_frame: Instant::now(),
+            tracking_mouse: false,
+            anim_timer_active: false,
+            watchdog_active: false,
+            taskbar_created_msg,
+            tray: None,
+            _watcher: None,
+            text: GdiPlusText::new(),
+        };
+        app.reload_pinned_icons();
+        app
+    }
+
+    fn compute_window_bounds(
+        cfg: &DockConfig,
+        monitor: &MonitorInfo,
+    ) -> (i32, i32, i32, u32, u32) {
+        let dpi = monitor.dpi_scale;
+        let anchor_bottom = if cfg.taskbar_mode == TaskbarMode::Coexist
+            && !is_windows_taskbar_autohide()
+            && monitor.work_rect.bottom < monitor.monitor_rect.bottom
+        {
+            monitor.work_rect.bottom
+        } else {
+            monitor.monitor_rect.bottom
+        };
+
+        let mon_w = monitor.width();
+        let mon_h = monitor.height();
+        let desired_w = (1600.0 * dpi).round() as i32;
+        let canvas_w = mon_w.min(desired_w).max(320).min(mon_w) as u32;
+        let canvas_h = (176.0 * dpi).round().max(120.0).min(mon_h as f32) as u32;
+
+        let max_x = (monitor.monitor_rect.right - canvas_w as i32).max(monitor.monitor_rect.left);
+        let win_x = (monitor.monitor_rect.left + (mon_w - canvas_w as i32) / 2)
+            .clamp(monitor.monitor_rect.left, max_x);
+        let win_y = anchor_bottom - canvas_h as i32;
+        (win_x, win_y, anchor_bottom, canvas_w, canvas_h)
+    }
+
+    fn reload_pinned_icons(&mut self) {
+        self.pinned_icons.clear();
+        for p in &self.cfg.pinned_apps {
+            let key = normalize_app_key(&p.path);
+            let icon = self.icon_cache.get_or_extract_path(
+                &key,
+                &p.path,
+                p.icon_path.as_deref(),
+                &p.name,
+            );
+            self.pinned_icons.insert(key, icon);
+        }
+    }
+
+    fn refresh_items(&mut self) {
+        let running = enumerate_running_apps(self.hwnd, &mut self.icon_cache);
+        if self.weather_icon_cache.0 != self.weather_snapshot.condition {
+            self.weather_icon_cache = (
+                self.weather_snapshot.condition,
+                Arc::new(IconImage::weather_tile_icon(
+                    64,
+                    self.weather_snapshot.condition,
+                )),
+            );
+        }
+        let opts = MergeOptions {
+            show_start: self.cfg.show_start_button,
+            show_bluetooth: self.cfg.show_bluetooth_button,
+            show_taskbar_toggle: self.cfg.show_taskbar_toggle_button,
+            windows_taskbar_visible: self.cfg.taskbar_mode == TaskbarMode::Coexist,
+            show_weather: self.cfg.show_weather_widget,
+            weather: &self.weather_snapshot,
+            weather_unit: self.cfg.weather_unit,
+            weather_icon: Some(self.weather_icon_cache.1.clone()),
+            show_clock: self.cfg.show_clock_widget,
+            clock: &self.clock_snapshot,
+            show_desktop: self.cfg.show_desktop_button,
+            show_recycle_bin: self.cfg.show_recycle_bin,
+            is_dark: self.palette.is_dark,
+        };
+        self.items = merge_dock_items(
+            &self.cfg.pinned_apps,
+            &running,
+            &self.pinned_icons,
+            &opts,
+            &self.util_icons,
+        );
+    }
+
+    fn apply_taskbar_and_geometry(&mut self) {
+        let (mon, list) = select_monitor(self.cfg.monitor_index, Some(self.hwnd));
+        self.monitor = mon;
+        self.monitors = list;
+
+        let reserved_h = dock_reserved_height_px(&self.cfg, self.monitor.dpi_scale);
+        apply_taskbar_mode(
+            self.cfg.taskbar_mode,
+            &self.monitor,
+            self.cfg.hide_all_monitor_taskbars,
+            self.cfg.auto_hide,
+            reserved_h,
+            self.cfg.reclaim_taskbar_work_area,
+        );
+
+        // Refresh monitor work rect after SPI_SETWORKAREA
+        let (mon2, list2) = select_monitor(self.cfg.monitor_index, Some(self.hwnd));
+        self.monitor = mon2;
+        self.monitors = list2;
+        self.update_geometry_and_surface();
+    }
+
+    fn update_geometry_and_surface(&mut self) {
+        let (mon, list) = select_monitor(self.cfg.monitor_index, Some(self.hwnd));
+        self.monitor = mon;
+        self.monitors = list;
+
+        let (wx, wy, ab, cw, ch) = Self::compute_window_bounds(&self.cfg, &self.monitor);
+        let size_changed = cw != self.canvas_w || ch != self.canvas_h;
+        self.win_x = wx;
+        self.win_y = wy;
+        self.anchor_bottom = ab;
+        self.canvas_w = cw;
+        self.canvas_h = ch;
+        if size_changed || self.surface.is_none() {
+            self.surface = LayeredSurface::new(cw, ch);
+        }
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                self.win_x,
+                self.win_y,
+                self.canvas_w as i32,
+                self.canvas_h as i32,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+
+    fn render_and_present(&mut self) {
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32().clamp(0.001, 0.05);
+        self.last_frame = now;
+
+        let dpi = self.monitor.dpi_scale;
+        let font_px = 12.5 * dpi;
+        let cw = self.canvas_w as f32;
+        let ch = self.canvas_h as f32;
+
+        let text_ref = &self.text;
+        let layout = self.animator.step_with_measure(
+            dt,
+            &self.items,
+            &self.cfg,
+            dpi,
+            cw,
+            ch,
+            |label| text_ref.measure_tooltip_text(label, font_px),
+        );
+
+        if let Some(surface) = self.surface.as_mut() {
+            let w = surface.width;
+            let h = surface.height;
+            let pixels = surface.pixels_mut();
+            render_dock_frame(pixels, w, h, &layout, &self.items, &self.palette, dpi);
+
+            // Render dynamic widget labels (Weather temp & Clock HH:MM / DD/MM)
+            for ci in &layout.items {
+                if ci.is_separator {
+                    continue;
+                }
+                let Some(item) = self.items.get(ci.index) else {
+                    continue;
+                };
+                match &item.kind {
+                    DockItemKind::Weather { short_temp, .. } => {
+                        let temp_rect = RectF::new(
+                            ci.rect.x + ci.rect.w * 0.04,
+                            ci.rect.y + ci.rect.h * 0.48,
+                            ci.rect.w * 0.92,
+                            ci.rect.h * 0.44,
+                        );
+                        let px_sz = (ci.rect.h * 0.28).clamp(9.0, 22.0);
+                        self.text.draw_widget_text(
+                            pixels,
+                            w,
+                            h,
+                            short_temp,
+                            temp_rect,
+                            px_sz,
+                            true,
+                            0xFFFF_FFFF,
+                            155,
+                        );
+                    }
+                    DockItemKind::Clock {
+                        time_hhmm,
+                        date_short,
+                    } => {
+                        let time_rect = RectF::new(
+                            ci.rect.x + ci.rect.w * 0.05,
+                            ci.rect.y + ci.rect.h * 0.14,
+                            ci.rect.w * 0.90,
+                            ci.rect.h * 0.42,
+                        );
+                        let date_rect = RectF::new(
+                            ci.rect.x + ci.rect.w * 0.05,
+                            ci.rect.y + ci.rect.h * 0.54,
+                            ci.rect.w * 0.90,
+                            ci.rect.h * 0.34,
+                        );
+                        let time_px = (ci.rect.h * 0.295).clamp(9.5, 22.0);
+                        let date_px = (ci.rect.h * 0.205).clamp(8.0, 16.0);
+                        let (time_col, date_col, shadow_a) = if self.palette.is_dark {
+                            (0xFFF6_F9FE, 0xFFD2_DEF2, 120u8)
+                        } else {
+                            (0xFF14_1924, 0xFF47_546C, 0u8)
+                        };
+                        self.text.draw_widget_text(
+                            pixels, w, h, time_hhmm, time_rect, time_px, true, time_col, shadow_a,
+                        );
+                        self.text.draw_widget_text(
+                            pixels, w, h, date_short, date_rect, date_px, false, date_col, 0,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Some(tip) = &layout.tooltip {
+                if tip.alpha > 0.02 {
+                    self.text.draw_tooltip_text(
+                        pixels,
+                        w,
+                        h,
+                        &tip.text,
+                        tip.pill_rect,
+                        font_px,
+                        self.palette.tooltip_text_argb,
+                        tip.alpha,
+                    );
+                }
+            }
+            surface.present(self.hwnd, self.win_x, self.win_y);
+        }
+
+        self.last_layout = Some(layout);
+        self.sync_timers();
+    }
+
+    fn sync_timers(&mut self) {
+        unsafe {
+            if self.hwnd.is_null() {
+                return;
+            }
+            let need_anim = self.animator.is_animating();
+            if need_anim && !self.anim_timer_active {
+                SetTimer(self.hwnd, TIMER_ANIMATION, 16, None);
+                self.anim_timer_active = true;
+            } else if !need_anim && self.anim_timer_active {
+                KillTimer(self.hwnd, TIMER_ANIMATION);
+                self.anim_timer_active = false;
+            }
+
+            let need_watchdog = self.cfg.auto_hide != AutoHideMode::Never
+                || self.tracking_mouse
+                || self.animator.is_hidden()
+                || self.cfg.taskbar_mode == TaskbarMode::HideTaskbar;
+            if need_watchdog && !self.watchdog_active {
+                SetTimer(self.hwnd, TIMER_WATCHDOG, 150, None);
+                self.watchdog_active = true;
+            } else if !need_watchdog && self.watchdog_active {
+                KillTimer(self.hwnd, TIMER_WATCHDOG);
+                self.watchdog_active = false;
+            }
+
+            SetTimer(self.hwnd, TIMER_TRIM_RAM, 30_000, None);
+        }
+    }
+
+    fn evaluate_auto_hide(&mut self) {
+        if self.cfg.taskbar_mode == TaskbarMode::HideTaskbar {
+            enforce_hidden_taskbar_if_needed(&self.monitor, self.cfg.hide_all_monitor_taskbars);
+        }
+
+        let mut cursor = POINT { x: 0, y: 0 };
+        unsafe {
+            GetCursorPos(&mut cursor);
+        }
+        let local_x = (cursor.x - self.win_x) as f32;
+        let local_y = (cursor.y - self.win_y) as f32;
+
+        if self.tracking_mouse {
+            if let Some(layout) = &self.last_layout {
+                if !layout.hit_test_interactive(local_x, local_y, self.canvas_h as f32) {
+                    self.tracking_mouse = false;
+                    self.animator.clear_cursor();
+                    self.render_and_present();
+                }
+            }
+        }
+
+        let in_wake_strip = cursor.x >= self.win_x
+            && cursor.x <= self.win_x + self.canvas_w as i32
+            && cursor.y >= self.anchor_bottom - (6.0 * self.monitor.dpi_scale).round() as i32
+            && cursor.y <= self.anchor_bottom + 4;
+
+        let in_pill = if let Some(layout) = &self.last_layout {
+            !self.animator.is_hidden()
+                && layout.hit_test_interactive(local_x, local_y, self.canvas_h as f32)
+        } else {
+            false
+        };
+
+        let should_hide = match self.cfg.auto_hide {
+            AutoHideMode::Never => false,
+            AutoHideMode::Always => !(in_wake_strip || in_pill),
+            AutoHideMode::Smart => {
+                if in_wake_strip || in_pill {
+                    false
+                } else {
+                    let zone_h = ((self.cfg.icon_size + self.cfg.bottom_margin + 18.0)
+                        * self.monitor.dpi_scale)
+                        .round() as i32;
+                    is_foreground_overlapping_dock(
+                        self.hwnd,
+                        &self.monitor,
+                        self.anchor_bottom,
+                        zone_h,
+                    )
+                }
+            }
+        };
+
+        if should_hide != self.animator.is_hidden() {
+            self.animator.set_hidden(should_hide);
+            self.render_and_present();
+        }
+    }
+
+    fn toggle_windows_taskbar(&mut self) {
+        self.cfg.taskbar_mode = match self.cfg.taskbar_mode {
+            TaskbarMode::Coexist => TaskbarMode::HideTaskbar,
+            TaskbarMode::HideTaskbar => TaskbarMode::Coexist,
+        };
+        let _ = save_config(&self.cfg);
+        self.apply_taskbar_and_geometry();
+        self.refresh_items();
+        self.evaluate_auto_hide();
+        self.render_and_present();
+    }
+
+    fn trigger_weather_fetch(&self) {
+        if !self.cfg.show_weather_widget || self.hwnd.is_null() {
+            return;
+        }
+        spawn_weather_refresh(
+            self.hwnd,
+            self.cfg.weather_location.clone(),
+            self.weather_shared.clone(),
+        );
+    }
+
+    fn handle_left_click(&mut self, x: f32, y: f32) {
+        let Some(idx) = self
+            .last_layout
+            .as_ref()
+            .and_then(|l| l.hit_test_icon(x, y))
+        else {
+            return;
+        };
+        let Some(item) = self.items.get(idx).cloned() else {
+            return;
+        };
+
+        match item.kind {
+            DockItemKind::StartMenu => {
+                open_start_menu();
+            }
+            DockItemKind::App {
+                path, args, hwnds, ..
+            } => {
+                if !hwnds.is_empty() {
+                    activate_or_toggle_app(&hwnds);
+                } else {
+                    self.animator.trigger_bounce(&item.id);
+                    launch_app(&path, args.as_deref());
+                    self.render_and_present();
+                }
+            }
+            DockItemKind::Bluetooth => {
+                open_bluetooth_settings();
+            }
+            DockItemKind::ToggleTaskbar { .. } => {
+                self.toggle_windows_taskbar();
+            }
+            DockItemKind::Weather { .. } => {
+                if self.weather_snapshot.temperature_c.is_none() {
+                    self.trigger_weather_fetch();
+                } else {
+                    open_weather_app();
+                }
+            }
+            DockItemKind::Clock { .. } => {
+                open_notification_calendar();
+            }
+            DockItemKind::ShowDesktop => {
+                toggle_show_desktop();
+            }
+            DockItemKind::RecycleBin => {
+                self.animator.trigger_bounce(&item.id);
+                open_recycle_bin();
+                self.render_and_present();
+            }
+            DockItemKind::Separator => {}
+        }
+    }
+
+    fn prepare_right_click(&self, x: f32, y: f32) -> Option<DockItem> {
+        let hit_idx = self
+            .last_layout
+            .as_ref()
+            .and_then(|l| l.hit_test_icon(x, y))?;
+        let item = self.items.get(hit_idx)?.clone();
+        if item.is_separator() {
+            None
+        } else {
+            Some(item)
+        }
+    }
+
+    fn apply_item_menu_cmd(&mut self, item: DockItem, cmd: u32) {
+        match item.kind {
+            DockItemKind::StartMenu => match cmd {
+                CMD_START_OPEN => open_start_menu(),
+                CMD_START_QUICK_SETTINGS => open_quick_settings(),
+                CMD_START_WIN_SETTINGS => open_windows_settings(),
+                CMD_START_TASKMGR => open_task_manager(),
+                CMD_START_LOCK => lock_workstation(),
+                _ => {}
+            },
+            DockItemKind::App {
+                key,
+                path,
+                args,
+                pinned,
+                hwnds,
+                window_titles,
+                ..
+            } => {
+                if cmd >= CMD_ITEM_FOCUS_WINDOW_BASE && cmd < CMD_ITEM_FOCUS_WINDOW_BASE + 16 {
+                    let idx = (cmd - CMD_ITEM_FOCUS_WINDOW_BASE) as usize;
+                    if let Some(&(hwnd_val, _)) = window_titles.get(idx) {
+                        focus_specific_window(hwnd_val);
+                    }
+                    return;
+                }
+                match cmd {
+                    CMD_ITEM_ACTIVATE_OR_LAUNCH => {
+                        if !hwnds.is_empty() {
+                            activate_or_toggle_app(&hwnds);
+                        } else {
+                            self.animator.trigger_bounce(&item.id);
+                            launch_app(&path, args.as_deref());
+                        }
+                    }
+                    CMD_ITEM_NEW_WINDOW => {
+                        self.animator.trigger_bounce(&item.id);
+                        launch_app(&path, args.as_deref());
+                    }
+                    CMD_ITEM_TOGGLE_PIN => {
+                        if pinned {
+                            self.cfg
+                                .pinned_apps
+                                .retain(|p| normalize_app_key(&p.path) != key);
+                        } else {
+                            self.cfg.pinned_apps.push(PinnedApp {
+                                name: item.title.clone(),
+                                path,
+                                args: None,
+                                icon_path: None,
+                            });
+                        }
+                        let _ = save_config(&self.cfg);
+                        self.reload_pinned_icons();
+                        self.refresh_items();
+                    }
+                    CMD_ITEM_CLOSE_WINDOWS => {
+                        close_app_windows(&hwnds);
+                    }
+                    _ => {}
+                }
+                self.render_and_present();
+            }
+            DockItemKind::Bluetooth => match cmd {
+                CMD_BT_SETTINGS => open_bluetooth_settings(),
+                CMD_BT_QUICK_SETTINGS => open_quick_settings(),
+                CMD_BT_CAST => open_cast_connect(),
+                CMD_BT_WIFI => open_wifi_settings(),
+                CMD_BT_SOUND => open_sound_settings(),
+                _ => {}
+            },
+            DockItemKind::ToggleTaskbar { .. } => match cmd {
+                CMD_TB_TOGGLE_NOW => self.toggle_windows_taskbar(),
+                CMD_TB_TOGGLE_ALL_MON => {
+                    self.cfg.hide_all_monitor_taskbars = !self.cfg.hide_all_monitor_taskbars;
+                    let _ = save_config(&self.cfg);
+                    self.apply_taskbar_and_geometry();
+                    self.render_and_present();
+                }
+                CMD_TB_OPEN_SETTINGS => open_windows_taskbar_settings(),
+                _ => {}
+            },
+            DockItemKind::Weather { .. } => match cmd {
+                CMD_WEATHER_REFRESH_NOW => self.trigger_weather_fetch(),
+                CMD_WEATHER_OPEN_APP => open_weather_app(),
+                _ => {}
+            },
+            DockItemKind::Clock { .. } => match cmd {
+                CMD_CLOCK_CALENDAR => open_notification_calendar(),
+                CMD_CLOCK_SETTINGS => open_datetime_settings(),
+                _ => {}
+            },
+            DockItemKind::ShowDesktop => {
+                if cmd == CMD_ITEM_ACTIVATE_OR_LAUNCH {
+                    toggle_show_desktop();
+                }
+            }
+            DockItemKind::RecycleBin => {
+                if cmd == CMD_ITEM_ACTIVATE_OR_LAUNCH {
+                    self.animator.trigger_bounce(&item.id);
+                    open_recycle_bin();
+                    self.render_and_present();
+                }
+            }
+            DockItemKind::Separator => {}
+        }
+    }
+
+    fn apply_main_menu_cmd(&mut self, cmd: u32, startup_was_enabled: bool) {
+        let mut cfg_changed = false;
+        let mut need_reapply_taskbar = false;
+        let mut need_refresh_items = false;
+
+        if cmd == CMD_MONITOR_AUTO {
+            self.cfg.monitor_index = None;
+            cfg_changed = true;
+            need_reapply_taskbar = true;
+        } else if cmd >= CMD_MONITOR_BASE && cmd < CMD_MONITOR_BASE + 16 {
+            let idx = (cmd - CMD_MONITOR_BASE) as usize;
+            self.cfg.monitor_index = Some(idx);
+            cfg_changed = true;
+            need_reapply_taskbar = true;
+        } else {
+            match cmd {
+                CMD_AUTOHIDE_SMART => {
+                    self.cfg.auto_hide = AutoHideMode::Smart;
+                    cfg_changed = true;
+                    need_reapply_taskbar = true;
+                }
+                CMD_AUTOHIDE_ALWAYS => {
+                    self.cfg.auto_hide = AutoHideMode::Always;
+                    cfg_changed = true;
+                    need_reapply_taskbar = true;
+                }
+                CMD_AUTOHIDE_NEVER => {
+                    self.cfg.auto_hide = AutoHideMode::Never;
+                    self.animator.set_hidden(false);
+                    cfg_changed = true;
+                    need_reapply_taskbar = true;
+                }
+                CMD_THEME_AUTO => {
+                    self.cfg.theme = ThemeMode::Auto;
+                    self.palette = resolve_palette(self.cfg.theme);
+                    cfg_changed = true;
+                    need_refresh_items = true;
+                }
+                CMD_THEME_DARK => {
+                    self.cfg.theme = ThemeMode::Dark;
+                    self.palette = resolve_palette(self.cfg.theme);
+                    cfg_changed = true;
+                    need_refresh_items = true;
+                }
+                CMD_THEME_LIGHT => {
+                    self.cfg.theme = ThemeMode::Light;
+                    self.palette = resolve_palette(self.cfg.theme);
+                    cfg_changed = true;
+                    need_refresh_items = true;
+                }
+                CMD_TASKBAR_COEXIST => {
+                    self.cfg.taskbar_mode = TaskbarMode::Coexist;
+                    cfg_changed = true;
+                    need_reapply_taskbar = true;
+                    need_refresh_items = true;
+                }
+                CMD_TASKBAR_HIDE => {
+                    self.cfg.taskbar_mode = TaskbarMode::HideTaskbar;
+                    cfg_changed = true;
+                    need_reapply_taskbar = true;
+                    need_refresh_items = true;
+                }
+                CMD_TASKBAR_HIDE_ALL => {
+                    self.cfg.hide_all_monitor_taskbars = !self.cfg.hide_all_monitor_taskbars;
+                    cfg_changed = true;
+                    need_reapply_taskbar = true;
+                }
+                CMD_TASKBAR_RECLAIM_AREA => {
+                    self.cfg.reclaim_taskbar_work_area = !self.cfg.reclaim_taskbar_work_area;
+                    cfg_changed = true;
+                    need_reapply_taskbar = true;
+                }
+                CMD_TOGGLE_START_BTN => {
+                    self.cfg.show_start_button = !self.cfg.show_start_button;
+                    cfg_changed = true;
+                    need_refresh_items = true;
+                }
+                CMD_TOGGLE_BLUETOOTH_BTN => {
+                    self.cfg.show_bluetooth_button = !self.cfg.show_bluetooth_button;
+                    cfg_changed = true;
+                    need_refresh_items = true;
+                }
+                CMD_TOGGLE_TASKBAR_BTN => {
+                    self.cfg.show_taskbar_toggle_button = !self.cfg.show_taskbar_toggle_button;
+                    cfg_changed = true;
+                    need_refresh_items = true;
+                }
+                CMD_TOGGLE_WEATHER_WIDGET => {
+                    self.cfg.show_weather_widget = !self.cfg.show_weather_widget;
+                    cfg_changed = true;
+                    need_refresh_items = true;
+                    if self.cfg.show_weather_widget {
+                        self.trigger_weather_fetch();
+                    }
+                }
+                CMD_TOGGLE_CLOCK_WIDGET => {
+                    self.cfg.show_clock_widget = !self.cfg.show_clock_widget;
+                    cfg_changed = true;
+                    need_refresh_items = true;
+                }
+                CMD_WEATHER_UNIT_C => {
+                    self.cfg.weather_unit = WeatherUnit::Celsius;
+                    cfg_changed = true;
+                    need_refresh_items = true;
+                }
+                CMD_WEATHER_UNIT_F => {
+                    self.cfg.weather_unit = WeatherUnit::Fahrenheit;
+                    cfg_changed = true;
+                    need_refresh_items = true;
+                }
+                CMD_REFRESH_WEATHER => {
+                    self.trigger_weather_fetch();
+                }
+                CMD_INSTALL_CANONICAL => {
+                    let _ = install_self_and_relaunch(|| {});
+                }
+                CMD_TOGGLE_STARTUP => {
+                    let _ = set_startup_enabled(!startup_was_enabled);
+                }
+                CMD_OPEN_WIN_TASKBAR_SETTINGS => {
+                    open_windows_taskbar_settings();
+                }
+                CMD_OPEN_CONFIG => {
+                    let _ = save_config(&self.cfg);
+                    let path_str = config_file_path().to_string_lossy().into_owned();
+                    launch_app("notepad.exe", Some(&path_str));
+                }
+                CMD_RELOAD_CONFIG => {
+                    self.cfg = load_or_create_config();
+                    self.palette = resolve_palette(self.cfg.theme);
+                    self.reload_pinned_icons();
+                    need_reapply_taskbar = true;
+                    need_refresh_items = true;
+                    self.trigger_weather_fetch();
+                }
+                CMD_EXIT => unsafe {
+                    restore_taskbar_if_hidden();
+                    DestroyWindow(self.hwnd);
+                    return;
+                },
+                _ => {}
+            }
+        }
+
+        if cfg_changed {
+            let _ = save_config(&self.cfg);
+        }
+        if need_reapply_taskbar {
+            self.apply_taskbar_and_geometry();
+        }
+        if need_refresh_items {
+            self.refresh_items();
+        }
+        self.evaluate_auto_hide();
+        self.render_and_present();
+    }
+
+    fn handle_drop_files(&mut self, hdrop: HDROP) {
+        unsafe {
+            let count = DragQueryFileW(hdrop, u32::MAX, null_mut(), 0);
+            let mut added = false;
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, null_mut(), 0);
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; (len as usize) + 1];
+                let copied = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), buf.len() as u32);
+                if copied == 0 {
+                    continue;
+                }
+                let path_str = from_wide_slice(&buf[..copied as usize]);
+                let key = normalize_app_key(&path_str);
+                if key.is_empty()
+                    || self
+                        .cfg
+                        .pinned_apps
+                        .iter()
+                        .any(|p| normalize_app_key(&p.path) == key)
+                {
+                    continue;
+                }
+                let name = Path::new(&path_str)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "App".to_string());
+                self.cfg.pinned_apps.push(PinnedApp {
+                    name,
+                    path: path_str,
+                    args: None,
+                    icon_path: None,
+                });
+                added = true;
+            }
+            DragFinish(hdrop);
+
+            if added {
+                let _ = save_config(&self.cfg);
+                self.reload_pinned_icons();
+                self.refresh_items();
+                self.render_and_present();
+            }
+        }
+    }
+}
+
+unsafe fn open_main_menu_modal(hwnd: HWND, app_ptr: *mut DockApp) {
+    let (cfg_snapshot, monitors_snapshot, startup, running_from_install) = {
+        let app = &*app_ptr;
+        (
+            app.cfg.clone(),
+            app.monitors.clone(),
+            is_startup_enabled(),
+            is_running_from_canonical_install(),
+        )
+    };
+    let Some(cmd) = show_main_dock_menu(
+        hwnd,
+        &cfg_snapshot,
+        &monitors_snapshot,
+        startup,
+        running_from_install,
+    ) else {
+        return;
+    };
+    let current_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DockApp;
+    if !current_ptr.is_null() {
+        (&mut *current_ptr).apply_main_menu_cmd(cmd, startup);
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam as *const CREATESTRUCTW);
+        let app_ptr = cs.lpCreateParams as *mut DockApp;
+        if !app_ptr.is_null() {
+            (*app_ptr).hwnd = hwnd;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
+        }
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    let app_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DockApp;
+    if app_ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    let taskbar_created_msg = (*app_ptr).taskbar_created_msg;
+    if taskbar_created_msg != 0 && msg == taskbar_created_msg {
+        let app = &mut *app_ptr;
+        if let Some(tray) = app.tray.as_mut() {
+            tray.re_register();
+        }
+        app.apply_taskbar_and_geometry();
+        app.render_and_present();
+        return 0;
+    }
+
+    match msg {
+        WM_NCHITTEST => {
+            let app = &*app_ptr;
+            let sx = lo_i16(lparam);
+            let sy = hi_i16(lparam);
+            let lx = (sx - app.win_x) as f32;
+            let ly = (sy - app.win_y) as f32;
+            if let Some(layout) = &app.last_layout {
+                if layout.hit_test_interactive(lx, ly, app.canvas_h as f32) {
+                    return HTCLIENT as LRESULT;
+                }
+            }
+            HTTRANSPARENT as LRESULT
+        }
+        WM_MOUSEMOVE => {
+            let app = &mut *app_ptr;
+            if !app.tracking_mouse {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut tme);
+                app.tracking_mouse = true;
+            }
+            let x = lo_i16(lparam) as f32;
+            let y = hi_i16(lparam) as f32;
+            if app.animator.is_hidden() {
+                app.animator.set_hidden(false);
+            }
+            app.animator.set_cursor(x, y);
+            app.render_and_present();
+            0
+        }
+        WM_MOUSELEAVE => {
+            let app = &mut *app_ptr;
+            app.tracking_mouse = false;
+            app.animator.clear_cursor();
+            app.render_and_present();
+            0
+        }
+        WM_LBUTTONUP => {
+            let x = lo_i16(lparam) as f32;
+            let y = hi_i16(lparam) as f32;
+            (&mut *app_ptr).handle_left_click(x, y);
+            0
+        }
+        WM_RBUTTONUP => {
+            let x = lo_i16(lparam) as f32;
+            let y = hi_i16(lparam) as f32;
+            let (hit_item, hide_all) = {
+                let app = &*app_ptr;
+                (
+                    app.prepare_right_click(x, y),
+                    app.cfg.hide_all_monitor_taskbars,
+                )
+            };
+            if let Some(item) = hit_item {
+                let cmd_opt = match &item.kind {
+                    DockItemKind::StartMenu => show_start_context_menu(hwnd),
+                    DockItemKind::App {
+                        pinned,
+                        window_titles,
+                        ..
+                    } => show_app_context_menu(hwnd, *pinned, window_titles),
+                    DockItemKind::Bluetooth => show_bluetooth_context_menu(hwnd),
+                    DockItemKind::ToggleTaskbar {
+                        windows_taskbar_visible,
+                    } => show_taskbar_toggle_context_menu(
+                        hwnd,
+                        *windows_taskbar_visible,
+                        hide_all,
+                    ),
+                    DockItemKind::Weather { .. } => show_weather_context_menu(hwnd),
+                    DockItemKind::Clock { .. } => show_clock_context_menu(hwnd),
+                    DockItemKind::ShowDesktop => show_utility_open_menu(hwnd, "Hiện Desktop"),
+                    DockItemKind::RecycleBin => show_utility_open_menu(hwnd, "Mở Recycle Bin"),
+                    DockItemKind::Separator => None,
+                };
+                if let Some(cmd) = cmd_opt {
+                    let current_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DockApp;
+                    if !current_ptr.is_null() {
+                        (&mut *current_ptr).apply_item_menu_cmd(item, cmd);
+                    }
+                }
+            } else {
+                open_main_menu_modal(hwnd, app_ptr);
+            }
+            0
+        }
+        WM_DROPFILES => {
+            (&mut *app_ptr).handle_drop_files(wparam as HDROP);
+            0
+        }
+        WM_APP_REFRESH_WINDOWS => {
+            SetTimer(hwnd, TIMER_DEBOUNCE_REFRESH, 65, None);
+            0
+        }
+        WM_APP_WEATHER_UPDATED => {
+            let app = &mut *app_ptr;
+            if let Ok(guard) = app.weather_shared.lock() {
+                app.weather_snapshot = guard.clone();
+            }
+            app.refresh_items();
+            app.render_and_present();
+            0
+        }
+        WM_APP_TRAY => {
+            let event = (lparam & 0xFFFF) as u32;
+            if event == WM_RBUTTONUP || event == WM_LBUTTONUP || event == WM_CONTEXTMENU {
+                open_main_menu_modal(hwnd, app_ptr);
+            }
+            0
+        }
+        WM_TIMER => {
+            let app = &mut *app_ptr;
+            match wparam {
+                TIMER_ANIMATION => {
+                    app.render_and_present();
+                }
+                TIMER_WATCHDOG => {
+                    app.evaluate_auto_hide();
+                }
+                TIMER_DEBOUNCE_REFRESH => {
+                    KillTimer(hwnd, TIMER_DEBOUNCE_REFRESH);
+                    app.refresh_items();
+                    app.evaluate_auto_hide();
+                    app.render_and_present();
+                }
+                TIMER_TRIM_RAM => {
+                    KillTimer(hwnd, TIMER_TRIM_RAM);
+                    if !app.animator.is_animating() {
+                        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+                    }
+                }
+                TIMER_CLOCK => {
+                    let next_clock = query_local_clock();
+                    if next_clock.minute_key != app.clock_snapshot.minute_key {
+                        app.clock_snapshot = next_clock;
+                        if app.cfg.show_clock_widget {
+                            app.refresh_items();
+                            app.render_and_present();
+                        }
+                    }
+                }
+                TIMER_WEATHER_INITIAL => {
+                    KillTimer(hwnd, TIMER_WEATHER_INITIAL);
+                    app.trigger_weather_fetch();
+                }
+                TIMER_WEATHER_POLL => {
+                    app.trigger_weather_fetch();
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            let app = &mut *app_ptr;
+            app.update_geometry_and_surface();
+            app.render_and_present();
+            0
+        }
+        WM_SETTINGCHANGE => {
+            let app = &mut *app_ptr;
+            let new_palette = resolve_palette(app.cfg.theme);
+            let theme_changed = new_palette.is_dark != app.palette.is_dark;
+            app.palette = new_palette;
+            if theme_changed {
+                app.refresh_items();
+            }
+            app.update_geometry_and_surface();
+            app.render_and_present();
+            0
+        }
+        WM_QUERYENDSESSION => {
+            restore_taskbar_if_hidden();
+            1
+        }
+        WM_ENDSESSION | WM_CLOSE => {
+            restore_taskbar_if_hidden();
+            if msg == WM_CLOSE {
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_DESTROY => {
+            restore_taskbar_if_hidden();
+            PostQuitMessage(0);
+            0
+        }
+        WM_NCDESTROY => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(app_ptr));
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+pub fn stop_existing_instance(only_if_different_exe: bool) -> bool {
+    unsafe {
+        let cls = to_wide("FloatDockWindowClass");
+        let existing_hwnd = FindWindowW(cls.as_ptr(), null());
+        if existing_hwnd.is_null() {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(existing_hwnd, &mut pid);
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+
+        let proc_handle = OwnedHandle(OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        ));
+        if only_if_different_exe && !proc_handle.0.is_null() {
+            let mut buf = vec![0u16; 1024];
+            let mut size = buf.len() as u32;
+            if QueryFullProcessImageNameW(
+                proc_handle.0,
+                PROCESS_NAME_WIN32,
+                buf.as_mut_ptr(),
+                &mut size,
+            ) != 0
+            {
+                let existing_path = from_wide_slice(&buf[..size as usize]);
+                if let Ok(cur_exe) = std::env::current_exe() {
+                    if same_windows_exe_path(&existing_path, &cur_exe.to_string_lossy()) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        PostMessageW(existing_hwnd, WM_CLOSE, 0, 0);
+        if !proc_handle.0.is_null() {
+            WaitForSingleObject(proc_handle.0, 2500);
+        }
+        true
+    }
+}
+
+pub fn run_dock_app(force_replace: bool) -> Result<(), String> {
+    install_panic_restore_hook();
+    enable_per_monitor_v2_dpi();
+
+    let mutex_name = to_wide("Local\\FloatDock_SingleInstance_v1");
+    let mut mutex_handle = unsafe { OwnedHandle(CreateMutexW(null(), 0, mutex_name.as_ptr())) };
+    if mutex_handle.0.is_null() {
+        return Err("Failed creating single-instance mutex".to_string());
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        drop(mutex_handle);
+        if !stop_existing_instance(!force_replace) {
+            return Ok(());
+        }
+        let mut acquired = None;
+        for _ in 0..20 {
+            let h = unsafe { OwnedHandle(CreateMutexW(null(), 0, mutex_name.as_ptr())) };
+            if !h.0.is_null() && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+                acquired = Some(h);
+                break;
+            }
+            drop(h);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        match acquired {
+            Some(h) => mutex_handle = h,
+            None => return Ok(()),
+        }
+    }
+    let _mutex_keepalive = mutex_handle;
+    sync_startup_path_if_enabled();
+
+    let cfg = load_or_create_config();
+    let (monitor, _monitors) = select_monitor(cfg.monitor_index, None);
+    let reserved_h = dock_reserved_height_px(&cfg, monitor.dpi_scale);
+    apply_taskbar_mode(
+        cfg.taskbar_mode,
+        &monitor,
+        cfg.hide_all_monitor_taskbars,
+        cfg.auto_hide,
+        reserved_h,
+        cfg.reclaim_taskbar_work_area,
+    );
+    let (monitor, monitors) = select_monitor(cfg.monitor_index, None);
+
+    unsafe {
+        let hinstance = GetModuleHandleW(null());
+        let cls_name = to_wide("FloatDockWindowClass");
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: cls_name.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        if RegisterClassExW(&wc) == 0 {
+            restore_taskbar_if_hidden();
+            return Err("RegisterClassExW failed".to_string());
+        }
+
+        let taskbar_created_msg = RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr());
+        let app_box = Box::new(DockApp::new(cfg, monitor, monitors, taskbar_created_msg));
+        let win_x = app_box.win_x;
+        let win_y = app_box.win_y;
+        let win_w = app_box.canvas_w as i32;
+        let win_h = app_box.canvas_h as i32;
+        let app_raw = Box::into_raw(app_box);
+
+        let title = to_wide("FloatDock");
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            cls_name.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP | WS_VISIBLE,
+            win_x,
+            win_y,
+            win_w,
+            win_h,
+            null_mut(),
+            null_mut(),
+            hinstance,
+            app_raw as *const c_void,
+        );
+        if hwnd.is_null() {
+            drop(Box::from_raw(app_raw));
+            restore_taskbar_if_hidden();
+            return Err("CreateWindowExW failed".to_string());
+        }
+
+        DragAcceptFiles(hwnd, 1);
+
+        {
+            let app = &mut *app_raw;
+            app.tray = Some(TrayManager::new(hwnd));
+            app._watcher = Some(WinEventWatcher::install(hwnd));
+            app.refresh_items();
+            app.evaluate_auto_hide();
+            app.render_and_present();
+        }
+
+        // Minute-precision low-overhead clock timer + non-blocking weather timers
+        SetTimer(hwnd, TIMER_CLOCK, 10_000, None);
+        SetTimer(hwnd, TIMER_WEATHER_INITIAL, 1_500, None);
+        SetTimer(hwnd, TIMER_WEATHER_POLL, 1_800_000, None);
+
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if IsWindow(hwnd) != 0 {
+            DestroyWindow(hwnd);
+        }
+        restore_taskbar_if_hidden();
+        Ok(())
+    }
+}
