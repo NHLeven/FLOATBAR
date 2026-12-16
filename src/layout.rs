@@ -139,6 +139,7 @@ pub struct DockAnimator {
     tooltip_alpha: f32,
     tooltip_x: f32,
     tooltip_x_initialized: bool,
+    suppress_tooltip: bool,
     settled: bool,
 }
 
@@ -162,7 +163,19 @@ impl DockAnimator {
             tooltip_alpha: 0.0,
             tooltip_x: 0.0,
             tooltip_x_initialized: false,
+            suppress_tooltip: false,
             settled: false,
+        }
+    }
+
+    pub fn hovered_index(&self) -> Option<usize> {
+        self.hovered_index
+    }
+
+    pub fn set_suppress_tooltip(&mut self, suppress: bool) {
+        if self.suppress_tooltip != suppress {
+            self.suppress_tooltip = suppress;
+            self.settled = false;
         }
     }
 
@@ -499,7 +512,11 @@ impl DockAnimator {
         self.hovered_index = new_hovered;
 
         // 6. Floating tooltip layout
-        let target_tip_alpha = if self.hovered_index.is_some() && cfg.show_tooltips && !self.target_hidden {
+        let target_tip_alpha = if self.hovered_index.is_some()
+            && cfg.show_tooltips
+            && !self.target_hidden
+            && !self.suppress_tooltip
+        {
             1.0
         } else {
             0.0
@@ -577,6 +594,175 @@ impl DockAnimator {
             hover_slot_spacing: spacing,
         }
     }
+}
+
+pub const MAX_PREVIEW_CARDS: usize = 5;
+
+#[derive(Clone, Debug)]
+pub struct PreviewCardLayout {
+    pub index: usize,
+    pub hwnd: isize,
+    pub title: String,
+    pub is_active: bool,
+    pub card_rect: RectF,
+    pub icon_rect: RectF,
+    pub title_rect: RectF,
+    pub close_rect: RectF,
+    pub thumb_rect: RectF,
+}
+
+#[derive(Clone, Debug)]
+pub struct PreviewPopupLayout {
+    pub screen_x: i32,
+    pub screen_y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub corner_radius: f32,
+    pub cards: Vec<PreviewCardLayout>,
+    pub overflow_count: usize,
+}
+
+impl PreviewPopupLayout {
+    pub fn hit_test_close(&self, local_x: f32, local_y: f32) -> Option<usize> {
+        for card in &self.cards {
+            if card.close_rect.contains(local_x, local_y) {
+                return Some(card.index);
+            }
+        }
+        None
+    }
+
+    pub fn hit_test_card(&self, local_x: f32, local_y: f32) -> Option<usize> {
+        for card in &self.cards {
+            if card.card_rect.contains(local_x, local_y) {
+                return Some(card.index);
+            }
+        }
+        None
+    }
+}
+
+/// Computes single-monitor-clamped geometry for the live window preview popup
+/// and its horizontal cards centered above an anchor dock icon.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_preview_popup_layout(
+    windows: &[(isize, String)],
+    active_hwnd: isize,
+    anchor_screen_x: f32,
+    anchor_screen_top_y: f32,
+    mon_left: i32,
+    mon_top: i32,
+    mon_right: i32,
+    dpi_scale: f32,
+) -> Option<PreviewPopupLayout> {
+    if windows.is_empty() {
+        return None;
+    }
+    let dpi = dpi_scale.max(0.75);
+    let shown_count = windows.len().min(MAX_PREVIEW_CARDS);
+    let overflow_count = windows.len().saturating_sub(shown_count);
+
+    let outer_pad = (9.0 * dpi).round();
+    let card_gap = (8.0 * dpi).round();
+    let edge_margin = (10.0 * dpi).round() as i32;
+    let mon_w = (mon_right - mon_left - edge_margin * 2).max(220) as f32;
+
+    let ideal_card_w = (206.0 * dpi).round();
+    let max_total_cards_w =
+        (mon_w - outer_pad * 2.0 - card_gap * (shown_count.saturating_sub(1) as f32)).max(130.0);
+    let card_w = (max_total_cards_w / shown_count as f32)
+        .floor()
+        .min(ideal_card_w)
+        .max((124.0 * dpi).round());
+
+    let header_h = (28.0 * dpi).round();
+    let thumb_pad = (7.0 * dpi).round();
+    let thumb_w = (card_w - thumb_pad * 2.0).max(80.0);
+    let thumb_h = (thumb_w * 0.5625).round().clamp((78.0 * dpi).round(), (122.0 * dpi).round());
+    let card_h = header_h + thumb_h + thumb_pad;
+
+    let popup_w = (outer_pad * 2.0
+        + card_w * shown_count as f32
+        + card_gap * (shown_count.saturating_sub(1) as f32))
+        .round() as u32;
+    let popup_h = (outer_pad * 2.0 + card_h).round() as u32;
+
+    let min_x = mon_left + edge_margin;
+    let max_x = (mon_right - edge_margin - popup_w as i32).max(min_x);
+    let screen_x = (anchor_screen_x.round() as i32 - popup_w as i32 / 2).clamp(min_x, max_x);
+
+    let gap_above_dock = (10.0 * dpi).round() as i32;
+    let min_y = mon_top + edge_margin;
+    let screen_y = (anchor_screen_top_y.round() as i32 - gap_above_dock - popup_h as i32).max(min_y);
+
+    let icon_sz = (16.0 * dpi).round();
+    let close_sz = (20.0 * dpi).round();
+    let mut cards = Vec::with_capacity(shown_count);
+    let mut cx = outer_pad;
+
+    for (i, (hwnd, title)) in windows.iter().take(shown_count).enumerate() {
+        let card_rect = RectF::new(cx, outer_pad, card_w, card_h);
+        let icon_rect = RectF::new(
+            cx + thumb_pad,
+            outer_pad + ((header_h - icon_sz) * 0.5).round(),
+            icon_sz,
+            icon_sz,
+        );
+        let close_rect = RectF::new(
+            cx + card_w - thumb_pad - close_sz,
+            outer_pad + ((header_h - close_sz) * 0.5).round(),
+            close_sz,
+            close_sz,
+        );
+        let title_x = icon_rect.right() + (6.0 * dpi).round();
+        let title_w = (close_rect.x - (4.0 * dpi).round() - title_x).max(24.0);
+        let title_rect = RectF::new(title_x, outer_pad, title_w, header_h);
+        let thumb_rect = RectF::new(cx + thumb_pad, outer_pad + header_h, thumb_w, thumb_h);
+
+        cards.push(PreviewCardLayout {
+            index: i,
+            hwnd: *hwnd,
+            title: title.clone(),
+            is_active: *hwnd != 0 && *hwnd == active_hwnd,
+            card_rect,
+            icon_rect,
+            title_rect,
+            close_rect,
+            thumb_rect,
+        });
+        cx += card_w + card_gap;
+    }
+
+    Some(PreviewPopupLayout {
+        screen_x,
+        screen_y,
+        width: popup_w.max(120),
+        height: popup_h.max(90),
+        corner_radius: (13.0 * dpi).round(),
+        cards,
+        overflow_count,
+    })
+}
+
+/// Computes an aspect-ratio-preserving destination rectangle `(left, top, right, bottom)`
+/// centered inside `viewport` for live DWM window thumbnails.
+pub fn fit_aspect_rect(viewport: RectF, src_w: i32, src_h: i32) -> (i32, i32, i32, i32) {
+    let vw = viewport.w.max(8.0);
+    let vh = viewport.h.max(8.0);
+    if src_w <= 0 || src_h <= 0 {
+        return (
+            viewport.x.round() as i32,
+            viewport.y.round() as i32,
+            viewport.right().round() as i32,
+            viewport.bottom().round() as i32,
+        );
+    }
+    let scale = (vw / src_w as f32).min(vh / src_h as f32);
+    let dw = (src_w as f32 * scale).round().clamp(8.0, vw);
+    let dh = (src_h as f32 * scale).round().clamp(8.0, vh);
+    let left = (viewport.x + (vw - dw) * 0.5).round() as i32;
+    let top = (viewport.y + (vh - dh) * 0.5).round() as i32;
+    (left, top, left + dw as i32, top + dh as i32)
 }
 
 #[cfg(test)]
@@ -718,5 +904,46 @@ mod tests {
         }
         assert!(layout.pill_rect.y > 170.0, "pill should slide off canvas: {}", layout.pill_rect.y);
         assert!(!anim.is_animating());
+    }
+
+    #[test]
+    fn preview_popup_layout_clamps_to_single_monitor_and_hits_cards_and_close() {
+        let wins = vec![
+            (101, "Tab 1 - Rust Docs".to_string()),
+            (102, "Tab 2 - GitHub".to_string()),
+            (103, "Tab 3 - YouTube".to_string()),
+        ];
+        // Near right edge of Monitor 1 (0..1920), must NOT spill onto Monitor 2 (1920..3840)
+        let popup = compute_preview_popup_layout(&wins, 102, 1880.0, 1000.0, 0, 0, 1920, 1.0)
+            .expect("non-empty preview layout");
+        assert_eq!(popup.cards.len(), 3);
+        assert!(popup.screen_x >= 10);
+        assert!(
+            popup.screen_x + popup.width as i32 <= 1910,
+            "spilled onto 2nd monitor: {}",
+            popup.screen_x + popup.width as i32
+        );
+        assert!(!popup.cards[0].is_active);
+        assert!(popup.cards[1].is_active);
+
+        let c1 = &popup.cards[1];
+        assert_eq!(
+            popup.hit_test_card(c1.thumb_rect.center_x(), c1.thumb_rect.center_y()),
+            Some(1)
+        );
+        assert_eq!(
+            popup.hit_test_close(c1.close_rect.center_x(), c1.close_rect.center_y()),
+            Some(1)
+        );
+        assert_eq!(
+            popup.hit_test_close(c1.thumb_rect.center_x(), c1.thumb_rect.center_y()),
+            None
+        );
+
+        // Aspect ratio fitting preserves portrait window inside landscape viewport
+        let (l, t, r, b) = fit_aspect_rect(RectF::new(10.0, 20.0, 180.0, 100.0), 500, 1000);
+        assert_eq!(b - t, 100);
+        assert_eq!(r - l, 50);
+        assert!(l > 10 && r < 190);
     }
 }

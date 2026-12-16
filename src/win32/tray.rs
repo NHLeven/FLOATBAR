@@ -50,6 +50,10 @@ pub const CMD_TOGGLE_CLOCK_WIDGET: u32 = 1044;
 pub const CMD_WEATHER_UNIT_C: u32 = 1045;
 pub const CMD_WEATHER_UNIT_F: u32 = 1046;
 pub const CMD_REFRESH_WEATHER: u32 = 1047;
+pub const CMD_TOGGLE_WIFI_BTN: u32 = 1048;
+pub const CMD_TOGGLE_RECYCLE_BIN: u32 = 1049;
+pub const CMD_TOGGLE_DESKTOP_BTN: u32 = 1050;
+pub const CMD_TOGGLE_WINDOW_PREVIEWS: u32 = 1051;
 
 pub const CMD_MONITOR_AUTO: u32 = 1100;
 pub const CMD_MONITOR_BASE: u32 = 1101;
@@ -74,6 +78,12 @@ pub const CMD_BT_CAST: u32 = 3103;
 pub const CMD_BT_WIFI: u32 = 3104;
 pub const CMD_BT_SOUND: u32 = 3105;
 
+pub const CMD_WIFI_FLYOUT: u32 = 3151;
+pub const CMD_WIFI_SETTINGS: u32 = 3152;
+pub const CMD_WIFI_QUICK_SETTINGS: u32 = 3153;
+pub const CMD_WIFI_NETWORK_SETTINGS: u32 = 3154;
+pub const CMD_WIFI_HIDE_ICON: u32 = 3155;
+
 pub const CMD_TB_TOGGLE_NOW: u32 = 3201;
 pub const CMD_TB_TOGGLE_ALL_MON: u32 = 3202;
 pub const CMD_TB_OPEN_SETTINGS: u32 = 3203;
@@ -83,6 +93,10 @@ pub const CMD_WEATHER_OPEN_APP: u32 = 3302;
 
 pub const CMD_CLOCK_CALENDAR: u32 = 3401;
 pub const CMD_CLOCK_SETTINGS: u32 = 3402;
+
+pub const CMD_TRASH_OPEN: u32 = 3501;
+pub const CMD_TRASH_EMPTY: u32 = 3502;
+pub const CMD_TRASH_HIDE_ICON: u32 = 3503;
 
 pub struct TrayManager {
     hwnd: HWND,
@@ -320,6 +334,12 @@ pub fn show_main_dock_menu(
             );
             append_item(
                 wid_menu,
+                CMD_TOGGLE_WIFI_BTN,
+                "Nút Mạng Wi-Fi nhanh",
+                cfg.show_wifi_button,
+            );
+            append_item(
+                wid_menu,
                 CMD_TOGGLE_BLUETOOTH_BTN,
                 "Nút Bluetooth nhanh",
                 cfg.show_bluetooth_button,
@@ -329,6 +349,25 @@ pub fn show_main_dock_menu(
                 CMD_TOGGLE_TASKBAR_BTN,
                 "Nút bật/tắt Taskbar Windows",
                 cfg.show_taskbar_toggle_button,
+            );
+            append_item(
+                wid_menu,
+                CMD_TOGGLE_DESKTOP_BTN,
+                "Nút Hiện Desktop",
+                cfg.show_desktop_button,
+            );
+            append_item(
+                wid_menu,
+                CMD_TOGGLE_RECYCLE_BIN,
+                "Thùng rác (Recycle Bin)",
+                cfg.show_recycle_bin,
+            );
+            AppendMenuW(wid_menu, MF_SEPARATOR, 0, null());
+            append_item(
+                wid_menu,
+                CMD_TOGGLE_WINDOW_PREVIEWS,
+                "Xem trước cửa sổ khi giữ chuột",
+                cfg.show_window_previews,
             );
             AppendMenuW(wid_menu, MF_SEPARATOR, 0, null());
             append_item(
@@ -571,6 +610,51 @@ pub fn show_utility_open_menu(hwnd: HWND, label: &str) -> Option<u32> {
             return None;
         }
         append_item(menu.0, CMD_ITEM_ACTIVATE_OR_LAUNCH, label, false);
+        track_menu(hwnd, menu.0)
+    }
+}
+
+pub fn show_wifi_context_menu(hwnd: HWND) -> Option<u32> {
+    unsafe {
+        let menu = OwnedHmenu(CreatePopupMenu());
+        if menu.0.is_null() {
+            return None;
+        }
+        append_item(menu.0, CMD_WIFI_FLYOUT, "Chọn mạng Wi-Fi nhanh", false);
+        append_item(menu.0, CMD_WIFI_SETTINGS, "Cài đặt Wi-Fi (Settings)", false);
+        append_item(
+            menu.0,
+            CMD_WIFI_QUICK_SETTINGS,
+            "Quick Settings (Win+A)",
+            false,
+        );
+        append_item(
+            menu.0,
+            CMD_WIFI_NETWORK_SETTINGS,
+            "Cài đặt Mạng & Internet",
+            false,
+        );
+        AppendMenuW(menu.0, MF_SEPARATOR, 0, null());
+        append_item(menu.0, CMD_WIFI_HIDE_ICON, "Ẩn nút Wi-Fi khỏi Dock", false);
+        track_menu(hwnd, menu.0)
+    }
+}
+
+pub fn show_recycle_bin_context_menu(hwnd: HWND) -> Option<u32> {
+    unsafe {
+        let menu = OwnedHmenu(CreatePopupMenu());
+        if menu.0.is_null() {
+            return None;
+        }
+        append_item(menu.0, CMD_TRASH_OPEN, "Mở Thùng rác (Recycle Bin)", false);
+        append_item(menu.0, CMD_TRASH_EMPTY, "Dọn sạch Thùng rác...", false);
+        AppendMenuW(menu.0, MF_SEPARATOR, 0, null());
+        append_item(
+            menu.0,
+            CMD_TRASH_HIDE_ICON,
+            "Ẩn Thùng rác khỏi Dock",
+            false,
+        );
         track_menu(hwnd, menu.0)
     }
 }

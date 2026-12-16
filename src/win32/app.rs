@@ -4,13 +4,14 @@ use crate::config::{
 };
 use crate::layout::{ComputedLayout, DockAnimator, RectF};
 use crate::model::{
-    merge_dock_items, normalize_app_key, DockItem, DockItemKind, IconImage, MergeOptions,
-    UtilIconSet,
+    canonical_app_key, merge_dock_items, normalize_app_key, pinned_app_key,
+    stabilize_running_groups, DockItem, DockItemKind, IconImage, MergeOptions, UtilIconSet,
 };
 use crate::renderer::{render_dock_frame, ThemePalette};
 use crate::weather::{ClockSnapshot, WeatherCondition, WeatherInfo, WeatherUnit};
 use crate::win32::dpi::{enable_per_monitor_v2_dpi, select_monitor, MonitorInfo};
 use crate::win32::icons::{load_recycle_bin_icon, IconCache};
+use crate::win32::preview::PreviewPopup;
 use crate::win32::startup::{
     install_self_and_relaunch, is_running_from_canonical_install, is_startup_enabled,
     set_startup_enabled, sync_startup_path_if_enabled,
@@ -22,31 +23,36 @@ use crate::win32::taskbar::{
 use crate::win32::text::GdiPlusText;
 use crate::win32::tray::{
     show_app_context_menu, show_bluetooth_context_menu, show_clock_context_menu,
-    show_main_dock_menu, show_start_context_menu, show_taskbar_toggle_context_menu,
-    show_utility_open_menu, show_weather_context_menu, TrayManager, CMD_AUTOHIDE_ALWAYS,
-    CMD_AUTOHIDE_NEVER, CMD_AUTOHIDE_SMART, CMD_BT_CAST, CMD_BT_QUICK_SETTINGS, CMD_BT_SETTINGS,
-    CMD_BT_SOUND, CMD_BT_WIFI, CMD_CLOCK_CALENDAR, CMD_CLOCK_SETTINGS, CMD_EXIT,
-    CMD_INSTALL_CANONICAL, CMD_ITEM_ACTIVATE_OR_LAUNCH, CMD_ITEM_CLOSE_WINDOWS,
-    CMD_ITEM_FOCUS_WINDOW_BASE, CMD_ITEM_NEW_WINDOW, CMD_ITEM_TOGGLE_PIN, CMD_MONITOR_AUTO,
-    CMD_MONITOR_BASE, CMD_OPEN_CONFIG, CMD_OPEN_WIN_TASKBAR_SETTINGS, CMD_REFRESH_WEATHER,
-    CMD_RELOAD_CONFIG, CMD_START_LOCK, CMD_START_OPEN, CMD_START_QUICK_SETTINGS, CMD_START_TASKMGR,
-    CMD_START_WIN_SETTINGS, CMD_TASKBAR_COEXIST, CMD_TASKBAR_HIDE, CMD_TASKBAR_HIDE_ALL,
-    CMD_TASKBAR_RECLAIM_AREA, CMD_TB_OPEN_SETTINGS, CMD_TB_TOGGLE_ALL_MON, CMD_TB_TOGGLE_NOW,
-    CMD_THEME_AUTO, CMD_THEME_DARK, CMD_THEME_LIGHT, CMD_TOGGLE_BLUETOOTH_BTN,
-    CMD_TOGGLE_CLOCK_WIDGET, CMD_TOGGLE_STARTUP, CMD_TOGGLE_START_BTN, CMD_TOGGLE_TASKBAR_BTN,
-    CMD_TOGGLE_WEATHER_WIDGET, CMD_WEATHER_OPEN_APP, CMD_WEATHER_REFRESH_NOW, CMD_WEATHER_UNIT_C,
-    CMD_WEATHER_UNIT_F, WM_APP_TRAY,
+    show_main_dock_menu, show_recycle_bin_context_menu, show_start_context_menu,
+    show_taskbar_toggle_context_menu, show_utility_open_menu, show_weather_context_menu,
+    show_wifi_context_menu, TrayManager, CMD_AUTOHIDE_ALWAYS, CMD_AUTOHIDE_NEVER,
+    CMD_AUTOHIDE_SMART, CMD_BT_CAST, CMD_BT_QUICK_SETTINGS, CMD_BT_SETTINGS, CMD_BT_SOUND,
+    CMD_BT_WIFI, CMD_CLOCK_CALENDAR, CMD_CLOCK_SETTINGS, CMD_EXIT, CMD_INSTALL_CANONICAL,
+    CMD_ITEM_ACTIVATE_OR_LAUNCH, CMD_ITEM_CLOSE_WINDOWS, CMD_ITEM_FOCUS_WINDOW_BASE,
+    CMD_ITEM_NEW_WINDOW, CMD_ITEM_TOGGLE_PIN, CMD_MONITOR_AUTO, CMD_MONITOR_BASE, CMD_OPEN_CONFIG,
+    CMD_OPEN_WIN_TASKBAR_SETTINGS, CMD_REFRESH_WEATHER, CMD_RELOAD_CONFIG, CMD_START_LOCK,
+    CMD_START_OPEN, CMD_START_QUICK_SETTINGS, CMD_START_TASKMGR, CMD_START_WIN_SETTINGS,
+    CMD_TASKBAR_COEXIST, CMD_TASKBAR_HIDE, CMD_TASKBAR_HIDE_ALL, CMD_TASKBAR_RECLAIM_AREA,
+    CMD_TB_OPEN_SETTINGS, CMD_TB_TOGGLE_ALL_MON, CMD_TB_TOGGLE_NOW, CMD_THEME_AUTO,
+    CMD_THEME_DARK, CMD_THEME_LIGHT, CMD_TOGGLE_BLUETOOTH_BTN, CMD_TOGGLE_CLOCK_WIDGET,
+    CMD_TOGGLE_DESKTOP_BTN, CMD_TOGGLE_RECYCLE_BIN, CMD_TOGGLE_STARTUP, CMD_TOGGLE_START_BTN,
+    CMD_TOGGLE_TASKBAR_BTN, CMD_TOGGLE_WEATHER_WIDGET, CMD_TOGGLE_WIFI_BTN,
+    CMD_TOGGLE_WINDOW_PREVIEWS, CMD_TRASH_EMPTY, CMD_TRASH_HIDE_ICON, CMD_TRASH_OPEN,
+    CMD_WEATHER_OPEN_APP, CMD_WEATHER_REFRESH_NOW, CMD_WEATHER_UNIT_C, CMD_WEATHER_UNIT_F,
+    CMD_WIFI_FLYOUT, CMD_WIFI_HIDE_ICON, CMD_WIFI_NETWORK_SETTINGS, CMD_WIFI_QUICK_SETTINGS,
+    CMD_WIFI_SETTINGS, WM_APP_TRAY,
 };
 use crate::win32::weather::{
     query_local_clock, spawn_weather_refresh, WM_APP_WEATHER_UPDATED,
 };
 use crate::win32::windows::{
-    activate_or_toggle_app, close_app_windows, enumerate_running_apps, focus_specific_window,
-    is_foreground_overlapping_dock, launch_app, lock_workstation, open_bluetooth_settings,
-    open_cast_connect, open_datetime_settings, open_notification_calendar, open_quick_settings,
-    open_recycle_bin, open_sound_settings, open_start_menu, open_task_manager, open_weather_app,
-    open_wifi_settings, open_windows_settings, open_windows_taskbar_settings, toggle_show_desktop,
-    WinEventWatcher, WM_APP_REFRESH_WINDOWS,
+    activate_or_toggle_app, close_app_windows, empty_recycle_bin, enumerate_running_apps,
+    focus_specific_window, is_foreground_overlapping_dock, launch_app, lock_workstation,
+    open_bluetooth_settings, open_cast_connect, open_datetime_settings, open_network_settings,
+    open_notification_calendar, open_quick_settings, open_recycle_bin, open_sound_settings,
+    open_start_menu, open_task_manager, open_weather_app, open_wifi_flyout, open_wifi_settings,
+    open_windows_settings, open_windows_taskbar_settings, toggle_show_desktop, WinEventWatcher,
+    WM_APP_REFRESH_WINDOWS,
 };
 use crate::win32::{from_wide_slice, to_wide, OwnedHandle, OwnedHbitmap, OwnedHdc, OwnedScreenDc};
 use std::collections::HashMap;
@@ -97,6 +103,7 @@ const TIMER_TRIM_RAM: usize = 4;
 const TIMER_CLOCK: usize = 5;
 const TIMER_WEATHER_INITIAL: usize = 6;
 const TIMER_WEATHER_POLL: usize = 7;
+const TIMER_HOVER_PREVIEW: usize = 8;
 
 fn lo_i16(lparam: isize) -> i32 {
     (lparam & 0xFFFF) as i16 as i32
@@ -261,6 +268,8 @@ struct DockApp {
     surface: Option<LayeredSurface>,
     icon_cache: IconCache,
     pinned_icons: HashMap<String, Arc<IconImage>>,
+    running_order: Vec<String>,
+    window_orders: HashMap<String, Vec<isize>>,
     util_icons: UtilIconSet,
     weather_shared: Arc<Mutex<WeatherInfo>>,
     weather_snapshot: WeatherInfo,
@@ -273,6 +282,10 @@ struct DockApp {
     tracking_mouse: bool,
     anim_timer_active: bool,
     watchdog_active: bool,
+    hover_preview_candidate: Option<String>,
+    hover_preview_timer_armed: bool,
+    preview_leave_since: Option<Instant>,
+    preview: Option<PreviewPopup>,
     taskbar_created_msg: u32,
     tray: Option<TrayManager>,
     _watcher: Option<WinEventWatcher>,
@@ -315,6 +328,8 @@ impl DockApp {
             surface: LayeredSurface::new(canvas_w, canvas_h),
             icon_cache: IconCache::new(),
             pinned_icons: HashMap::new(),
+            running_order: Vec::new(),
+            window_orders: HashMap::new(),
             util_icons,
             weather_shared,
             weather_snapshot,
@@ -327,6 +342,10 @@ impl DockApp {
             tracking_mouse: false,
             anim_timer_active: false,
             watchdog_active: false,
+            hover_preview_candidate: None,
+            hover_preview_timer_armed: false,
+            preview_leave_since: None,
+            preview: None,
             taskbar_created_msg,
             tray: None,
             _watcher: None,
@@ -366,19 +385,25 @@ impl DockApp {
     fn reload_pinned_icons(&mut self) {
         self.pinned_icons.clear();
         for p in &self.cfg.pinned_apps {
-            let key = normalize_app_key(&p.path);
+            let ckey = pinned_app_key(p);
+            let raw_key = normalize_app_key(&p.path);
             let icon = self.icon_cache.get_or_extract_path(
-                &key,
+                &ckey,
                 &p.path,
                 p.icon_path.as_deref(),
                 &p.name,
             );
-            self.pinned_icons.insert(key, icon);
+            self.pinned_icons.insert(ckey, icon.clone());
+            if !raw_key.is_empty() {
+                self.pinned_icons.entry(raw_key).or_insert(icon);
+            }
         }
     }
 
     fn refresh_items(&mut self) {
-        let running = enumerate_running_apps(self.hwnd, &mut self.icon_cache);
+        let mut running = enumerate_running_apps(self.hwnd, &mut self.icon_cache);
+        stabilize_running_groups(&mut running, &mut self.running_order, &mut self.window_orders);
+
         if self.weather_icon_cache.0 != self.weather_snapshot.condition {
             self.weather_icon_cache = (
                 self.weather_snapshot.condition,
@@ -390,6 +415,7 @@ impl DockApp {
         }
         let opts = MergeOptions {
             show_start: self.cfg.show_start_button,
+            show_wifi: self.cfg.show_wifi_button,
             show_bluetooth: self.cfg.show_bluetooth_button,
             show_taskbar_toggle: self.cfg.show_taskbar_toggle_button,
             windows_taskbar_visible: self.cfg.taskbar_mode == TaskbarMode::Coexist,
@@ -410,6 +436,51 @@ impl DockApp {
             &opts,
             &self.util_icons,
         );
+
+        // Keep open preview popup synchronized if a window closed or changed title
+        if let Some(open_key) = self
+            .preview
+            .as_ref()
+            .and_then(|p| p.current_app_key())
+            .map(|s| s.to_string())
+        {
+            let matching = self.items.iter().enumerate().find_map(|(idx, it)| {
+                if let DockItemKind::App {
+                    key, window_titles, ..
+                } = &it.kind
+                {
+                    if key == &open_key && !window_titles.is_empty() {
+                        return Some((idx, window_titles.clone(), it.icon.clone()));
+                    }
+                }
+                None
+            });
+            if let Some((idx, wins, icon)) = matching {
+                if let (Some(layout), Some(preview)) = (&self.last_layout, self.preview.as_mut()) {
+                    let anchor_x = layout
+                        .items
+                        .get(idx)
+                        .map(|ci| self.win_x as f32 + ci.rect.center_x())
+                        .unwrap_or((self.win_x + self.canvas_w as i32 / 2) as f32);
+                    let anchor_top = layout
+                        .items
+                        .get(idx)
+                        .map(|ci| self.win_y as f32 + layout.pill_rect.y.min(ci.rect.y))
+                        .unwrap_or(self.win_y as f32 + layout.pill_rect.y);
+                    preview.show(
+                        &open_key,
+                        &wins,
+                        icon,
+                        anchor_x,
+                        anchor_top,
+                        &self.monitor,
+                        self.palette,
+                    );
+                }
+            } else {
+                self.hide_preview_popup();
+            }
+        }
     }
 
     fn apply_taskbar_and_geometry(&mut self) {
@@ -570,7 +641,151 @@ impl DockApp {
         }
 
         self.last_layout = Some(layout);
+        self.update_hover_preview_tracking();
         self.sync_timers();
+    }
+
+    fn preview_is_visible(&self) -> bool {
+        self.preview.as_ref().map(|p| p.is_visible()).unwrap_or(false)
+    }
+
+    fn disarm_hover_preview_timer(&mut self) {
+        if self.hover_preview_timer_armed && !self.hwnd.is_null() {
+            unsafe {
+                KillTimer(self.hwnd, TIMER_HOVER_PREVIEW);
+            }
+        }
+        self.hover_preview_timer_armed = false;
+        self.hover_preview_candidate = None;
+    }
+
+    fn hide_preview_popup(&mut self) {
+        self.disarm_hover_preview_timer();
+        self.preview_leave_since = None;
+        if let Some(preview) = self.preview.as_mut() {
+            preview.hide();
+        }
+        self.animator.set_suppress_tooltip(false);
+    }
+
+    fn hovered_running_app_key(&self) -> Option<String> {
+        let idx = self.animator.hovered_index()?;
+        let item = self.items.get(idx)?;
+        if let DockItemKind::App { key, hwnds, .. } = &item.kind {
+            if !hwnds.is_empty() {
+                return Some(key.clone());
+            }
+        }
+        None
+    }
+
+    fn update_hover_preview_tracking(&mut self) {
+        if !self.cfg.show_window_previews || self.animator.is_hidden() || self.hwnd.is_null() {
+            self.disarm_hover_preview_timer();
+            self.animator.set_suppress_tooltip(false);
+            return;
+        }
+
+        let open_key = self
+            .preview
+            .as_ref()
+            .and_then(|p| p.current_app_key())
+            .map(|s| s.to_string());
+        let hovered_key = self.hovered_running_app_key();
+
+        if let Some(hkey) = hovered_key {
+            if open_key.as_deref() == Some(hkey.as_str()) {
+                self.disarm_hover_preview_timer();
+                self.preview_leave_since = None;
+                self.animator.set_suppress_tooltip(true);
+            } else if self.hover_preview_candidate.as_deref() != Some(hkey.as_str()) {
+                self.hover_preview_candidate = Some(hkey);
+                self.hover_preview_timer_armed = true;
+                unsafe {
+                    SetTimer(
+                        self.hwnd,
+                        TIMER_HOVER_PREVIEW,
+                        self.cfg.preview_hover_delay_ms,
+                        None,
+                    );
+                }
+            }
+        } else {
+            self.disarm_hover_preview_timer();
+            if open_key.is_none() {
+                self.animator.set_suppress_tooltip(false);
+            }
+        }
+    }
+
+    fn trigger_hover_preview_from_timer(&mut self) {
+        self.hover_preview_timer_armed = false;
+        if !self.hwnd.is_null() {
+            unsafe {
+                KillTimer(self.hwnd, TIMER_HOVER_PREVIEW);
+            }
+        }
+        if !self.cfg.show_window_previews || self.animator.is_hidden() {
+            return;
+        }
+        let Some(candidate_key) = self.hover_preview_candidate.clone() else {
+            return;
+        };
+
+        // If cursor already moved up into an existing open preview popup, don't hijack it
+        let mut cursor = POINT { x: 0, y: 0 };
+        unsafe {
+            GetCursorPos(&mut cursor);
+        }
+        if let Some(preview) = &self.preview {
+            if preview.is_visible()
+                && preview.current_app_key() != Some(candidate_key.as_str())
+                && self.hovered_running_app_key().as_deref() != Some(candidate_key.as_str())
+                && preview.contains_or_bridges_cursor(cursor)
+            {
+                return;
+            }
+        }
+
+        let Some(idx) = self.animator.hovered_index() else {
+            return;
+        };
+        let Some(item) = self.items.get(idx) else {
+            return;
+        };
+        let DockItemKind::App {
+            key, window_titles, ..
+        } = &item.kind
+        else {
+            return;
+        };
+        if key != &candidate_key || window_titles.is_empty() {
+            return;
+        }
+        let Some(layout) = &self.last_layout else {
+            return;
+        };
+        let Some(ci) = layout.items.get(idx) else {
+            return;
+        };
+
+        let anchor_screen_x = self.win_x as f32 + ci.rect.center_x();
+        let anchor_screen_top_y = self.win_y as f32 + layout.pill_rect.y.min(ci.rect.y);
+
+        if let Some(preview) = self.preview.as_mut() {
+            preview.show(
+                key,
+                window_titles,
+                item.icon.clone(),
+                anchor_screen_x,
+                anchor_screen_top_y,
+                &self.monitor,
+                self.palette,
+            );
+            self.preview_leave_since = None;
+            self.animator.set_suppress_tooltip(true);
+            self.render_and_present();
+        }
     }
 
     fn sync_timers(&mut self) {
@@ -590,6 +805,7 @@ impl DockApp {
             let need_watchdog = self.cfg.auto_hide != AutoHideMode::Never
                 || self.tracking_mouse
                 || self.animator.is_hidden()
+                || self.preview_is_visible()
                 || self.cfg.taskbar_mode == TaskbarMode::HideTaskbar;
             if need_watchdog && !self.watchdog_active {
                 SetTimer(self.hwnd, TIMER_WATCHDOG, 150, None);
@@ -625,6 +841,31 @@ impl DockApp {
             }
         }
 
+        let in_preview = self
+            .preview
+            .as_ref()
+            .map(|p| p.contains_or_bridges_cursor(cursor))
+            .unwrap_or(false);
+
+        if self.preview_is_visible() {
+            let same_dock_icon = match (
+                self.preview.as_ref().and_then(|p| p.current_app_key()),
+                self.hovered_running_app_key(),
+            ) {
+                (Some(open_k), Some(hov_k)) => open_k == hov_k.as_str(),
+                _ => false,
+            };
+            if in_preview || same_dock_icon {
+                self.preview_leave_since = None;
+            } else {
+                let since = *self.preview_leave_since.get_or_insert_with(Instant::now);
+                if since.elapsed().as_millis() >= 180 {
+                    self.hide_preview_popup();
+                    self.render_and_present();
+                }
+            }
+        }
+
         let in_wake_strip = cursor.x >= self.win_x
             && cursor.x <= self.win_x + self.canvas_w as i32
             && cursor.y >= self.anchor_bottom - (6.0 * self.monitor.dpi_scale).round() as i32
@@ -639,9 +880,9 @@ impl DockApp {
 
         let should_hide = match self.cfg.auto_hide {
             AutoHideMode::Never => false,
-            AutoHideMode::Always => !(in_wake_strip || in_pill),
+            AutoHideMode::Always => !(in_wake_strip || in_pill || in_preview),
             AutoHideMode::Smart => {
-                if in_wake_strip || in_pill {
+                if in_wake_strip || in_pill || in_preview {
                     false
                 } else {
                     let zone_h = ((self.cfg.icon_size + self.cfg.bottom_margin + 18.0)
@@ -658,6 +899,9 @@ impl DockApp {
         };
 
         if should_hide != self.animator.is_hidden() {
+            if should_hide {
+                self.hide_preview_popup();
+            }
             self.animator.set_hidden(should_hide);
             self.render_and_present();
         }
@@ -687,6 +931,8 @@ impl DockApp {
     }
 
     fn handle_left_click(&mut self, x: f32, y: f32) {
+        self.hide_preview_popup();
+
         let Some(idx) = self
             .last_layout
             .as_ref()
@@ -712,6 +958,9 @@ impl DockApp {
                     launch_app(&path, args.as_deref());
                     self.render_and_present();
                 }
+            }
+            DockItemKind::Wifi => {
+                open_wifi_flyout();
             }
             DockItemKind::Bluetooth => {
                 open_bluetooth_settings();
@@ -797,7 +1046,7 @@ impl DockApp {
                         if pinned {
                             self.cfg
                                 .pinned_apps
-                                .retain(|p| normalize_app_key(&p.path) != key);
+                                .retain(|p| pinned_app_key(p) != key);
                         } else {
                             self.cfg.pinned_apps.push(PinnedApp {
                                 name: item.title.clone(),
@@ -817,6 +1066,19 @@ impl DockApp {
                 }
                 self.render_and_present();
             }
+            DockItemKind::Wifi => match cmd {
+                CMD_WIFI_FLYOUT => open_wifi_flyout(),
+                CMD_WIFI_SETTINGS => open_wifi_settings(),
+                CMD_WIFI_QUICK_SETTINGS => open_quick_settings(),
+                CMD_WIFI_NETWORK_SETTINGS => open_network_settings(),
+                CMD_WIFI_HIDE_ICON => {
+                    self.cfg.show_wifi_button = false;
+                    let _ = save_config(&self.cfg);
+                    self.refresh_items();
+                    self.render_and_present();
+                }
+                _ => {}
+            },
             DockItemKind::Bluetooth => match cmd {
                 CMD_BT_SETTINGS => open_bluetooth_settings(),
                 CMD_BT_QUICK_SETTINGS => open_quick_settings(),
@@ -851,13 +1113,23 @@ impl DockApp {
                     toggle_show_desktop();
                 }
             }
-            DockItemKind::RecycleBin => {
-                if cmd == CMD_ITEM_ACTIVATE_OR_LAUNCH {
+            DockItemKind::RecycleBin => match cmd {
+                CMD_ITEM_ACTIVATE_OR_LAUNCH | CMD_TRASH_OPEN => {
                     self.animator.trigger_bounce(&item.id);
                     open_recycle_bin();
                     self.render_and_present();
                 }
-            }
+                CMD_TRASH_EMPTY => {
+                    empty_recycle_bin(self.hwnd);
+                }
+                CMD_TRASH_HIDE_ICON => {
+                    self.cfg.show_recycle_bin = false;
+                    let _ = save_config(&self.cfg);
+                    self.refresh_items();
+                    self.render_and_present();
+                }
+                _ => {}
+            },
             DockItemKind::Separator => {}
         }
     }
@@ -939,6 +1211,11 @@ impl DockApp {
                     cfg_changed = true;
                     need_refresh_items = true;
                 }
+                CMD_TOGGLE_WIFI_BTN => {
+                    self.cfg.show_wifi_button = !self.cfg.show_wifi_button;
+                    cfg_changed = true;
+                    need_refresh_items = true;
+                }
                 CMD_TOGGLE_BLUETOOTH_BTN => {
                     self.cfg.show_bluetooth_button = !self.cfg.show_bluetooth_button;
                     cfg_changed = true;
@@ -948,6 +1225,23 @@ impl DockApp {
                     self.cfg.show_taskbar_toggle_button = !self.cfg.show_taskbar_toggle_button;
                     cfg_changed = true;
                     need_refresh_items = true;
+                }
+                CMD_TOGGLE_DESKTOP_BTN => {
+                    self.cfg.show_desktop_button = !self.cfg.show_desktop_button;
+                    cfg_changed = true;
+                    need_refresh_items = true;
+                }
+                CMD_TOGGLE_RECYCLE_BIN => {
+                    self.cfg.show_recycle_bin = !self.cfg.show_recycle_bin;
+                    cfg_changed = true;
+                    need_refresh_items = true;
+                }
+                CMD_TOGGLE_WINDOW_PREVIEWS => {
+                    self.cfg.show_window_previews = !self.cfg.show_window_previews;
+                    if !self.cfg.show_window_previews {
+                        self.hide_preview_popup();
+                    }
+                    cfg_changed = true;
                 }
                 CMD_TOGGLE_WEATHER_WIDGET => {
                     self.cfg.show_weather_widget = !self.cfg.show_weather_widget;
@@ -992,12 +1286,16 @@ impl DockApp {
                 CMD_RELOAD_CONFIG => {
                     self.cfg = load_or_create_config();
                     self.palette = resolve_palette(self.cfg.theme);
+                    if !self.cfg.show_window_previews {
+                        self.hide_preview_popup();
+                    }
                     self.reload_pinned_icons();
                     need_reapply_taskbar = true;
                     need_refresh_items = true;
                     self.trigger_weather_fetch();
                 }
                 CMD_EXIT => unsafe {
+                    self.hide_preview_popup();
                     restore_taskbar_if_hidden();
                     DestroyWindow(self.hwnd);
                     return;
@@ -1034,26 +1332,27 @@ impl DockApp {
                     continue;
                 }
                 let path_str = from_wide_slice(&buf[..copied as usize]);
-                let key = normalize_app_key(&path_str);
+                let name = Path::new(&path_str)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "App".to_string());
+                let candidate = PinnedApp {
+                    name,
+                    path: path_str,
+                    args: None,
+                    icon_path: None,
+                };
+                let key = pinned_app_key(&candidate);
                 if key.is_empty()
                     || self
                         .cfg
                         .pinned_apps
                         .iter()
-                        .any(|p| normalize_app_key(&p.path) == key)
+                        .any(|p| pinned_app_key(p) == key)
                 {
                     continue;
                 }
-                let name = Path::new(&path_str)
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "App".to_string());
-                self.cfg.pinned_apps.push(PinnedApp {
-                    name,
-                    path: path_str,
-                    args: None,
-                    icon_path: None,
-                });
+                self.cfg.pinned_apps.push(candidate);
                 added = true;
             }
             DragFinish(hdrop);
@@ -1070,7 +1369,8 @@ impl DockApp {
 
 unsafe fn open_main_menu_modal(hwnd: HWND, app_ptr: *mut DockApp) {
     let (cfg_snapshot, monitors_snapshot, startup, running_from_install) = {
-        let app = &*app_ptr;
+        let app = &mut *app_ptr;
+        app.hide_preview_popup();
         (
             app.cfg.clone(),
             app.monitors.clone(),
@@ -1163,6 +1463,7 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSELEAVE => {
             let app = &mut *app_ptr;
             app.tracking_mouse = false;
+            app.disarm_hover_preview_timer();
             app.animator.clear_cursor();
             app.render_and_present();
             0
@@ -1177,7 +1478,8 @@ unsafe extern "system" fn wnd_proc(
             let x = lo_i16(lparam) as f32;
             let y = hi_i16(lparam) as f32;
             let (hit_item, hide_all) = {
-                let app = &*app_ptr;
+                let app = &mut *app_ptr;
+                app.hide_preview_popup();
                 (
                     app.prepare_right_click(x, y),
                     app.cfg.hide_all_monitor_taskbars,
@@ -1191,6 +1493,7 @@ unsafe extern "system" fn wnd_proc(
                         window_titles,
                         ..
                     } => show_app_context_menu(hwnd, *pinned, window_titles),
+                    DockItemKind::Wifi => show_wifi_context_menu(hwnd),
                     DockItemKind::Bluetooth => show_bluetooth_context_menu(hwnd),
                     DockItemKind::ToggleTaskbar {
                         windows_taskbar_visible,
@@ -1202,7 +1505,7 @@ unsafe extern "system" fn wnd_proc(
                     DockItemKind::Weather { .. } => show_weather_context_menu(hwnd),
                     DockItemKind::Clock { .. } => show_clock_context_menu(hwnd),
                     DockItemKind::ShowDesktop => show_utility_open_menu(hwnd, "Hiện Desktop"),
-                    DockItemKind::RecycleBin => show_utility_open_menu(hwnd, "Mở Recycle Bin"),
+                    DockItemKind::RecycleBin => show_recycle_bin_context_menu(hwnd),
                     DockItemKind::Separator => None,
                 };
                 if let Some(cmd) = cmd_opt {
@@ -1257,7 +1560,7 @@ unsafe extern "system" fn wnd_proc(
                 }
                 TIMER_TRIM_RAM => {
                     KillTimer(hwnd, TIMER_TRIM_RAM);
-                    if !app.animator.is_animating() {
+                    if !app.animator.is_animating() && !app.preview_is_visible() {
                         SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
                     }
                 }
@@ -1278,12 +1581,16 @@ unsafe extern "system" fn wnd_proc(
                 TIMER_WEATHER_POLL => {
                     app.trigger_weather_fetch();
                 }
+                TIMER_HOVER_PREVIEW => {
+                    app.trigger_hover_preview_from_timer();
+                }
                 _ => {}
             }
             0
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
             let app = &mut *app_ptr;
+            app.hide_preview_popup();
             app.update_geometry_and_surface();
             app.render_and_present();
             0
@@ -1305,6 +1612,7 @@ unsafe extern "system" fn wnd_proc(
             1
         }
         WM_ENDSESSION | WM_CLOSE => {
+            (&mut *app_ptr).hide_preview_popup();
             restore_taskbar_if_hidden();
             if msg == WM_CLOSE {
                 DestroyWindow(hwnd);
@@ -1312,6 +1620,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => {
+            (&mut *app_ptr).hide_preview_popup();
             restore_taskbar_if_hidden();
             PostQuitMessage(0);
             0
@@ -1467,9 +1776,11 @@ pub fn run_dock_app(force_replace: bool) -> Result<(), String> {
         }
 
         DragAcceptFiles(hwnd, 1);
+        let _ = canonical_app_key;
 
         {
             let app = &mut *app_raw;
+            app.preview = Some(PreviewPopup::new(hwnd));
             app.tray = Some(TrayManager::new(hwnd));
             app._watcher = Some(WinEventWatcher::install(hwnd));
             app.refresh_items();

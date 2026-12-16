@@ -10,7 +10,8 @@ use windows_sys::Win32::Graphics::GdiPlus::{
     GdipSetTextRenderingHint, GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, GpBitmap,
     GpBrush, GpFont, GpFontFamily, GpGraphics, GpImage, GpSolidFill, GpStringFormat,
     PixelFormatAlpha, PixelFormatGDI, PixelFormatPAlpha, RectF, StringAlignmentCenter,
-    StringTrimmingEllipsisCharacter, TextRenderingHintAntiAliasGridFit, UnitPixel,
+    StringAlignmentNear, StringFormatFlagsNoWrap, StringTrimmingEllipsisCharacter,
+    TextRenderingHintAntiAliasGridFit, UnitPixel,
 };
 
 const PIXEL_FORMAT_32BPP_PARGB: i32 =
@@ -19,6 +20,7 @@ const PIXEL_FORMAT_32BPP_PARGB: i32 =
 pub struct GdiPlusText {
     font_family: *mut GpFontFamily,
     string_format: *mut GpStringFormat,
+    left_format: *mut GpStringFormat,
     measure_bmp: *mut GpBitmap,
     measure_gfx: *mut GpGraphics,
     _measure_buf: [u32; 4],
@@ -39,6 +41,7 @@ impl GdiPlusText {
                 return Self {
                     font_family: null_mut(),
                     string_format: null_mut(),
+                    left_format: null_mut(),
                     measure_bmp: null_mut(),
                     measure_gfx: null_mut(),
                     _measure_buf: [0; 4],
@@ -54,10 +57,21 @@ impl GdiPlusText {
             }
 
             let mut string_format: *mut GpStringFormat = null_mut();
-            if GdipCreateStringFormat(0, 0, &mut string_format) == 0 && !string_format.is_null() {
+            if GdipCreateStringFormat(StringFormatFlagsNoWrap, 0, &mut string_format) == 0
+                && !string_format.is_null()
+            {
                 GdipSetStringFormatAlign(string_format, StringAlignmentCenter);
                 GdipSetStringFormatLineAlign(string_format, StringAlignmentCenter);
                 GdipSetStringFormatTrimming(string_format, StringTrimmingEllipsisCharacter);
+            }
+
+            let mut left_format: *mut GpStringFormat = null_mut();
+            if GdipCreateStringFormat(StringFormatFlagsNoWrap, 0, &mut left_format) == 0
+                && !left_format.is_null()
+            {
+                GdipSetStringFormatAlign(left_format, StringAlignmentNear);
+                GdipSetStringFormatLineAlign(left_format, StringAlignmentCenter);
+                GdipSetStringFormatTrimming(left_format, StringTrimmingEllipsisCharacter);
             }
 
             let mut measure_buf = [0u32; 4];
@@ -82,6 +96,7 @@ impl GdiPlusText {
             Self {
                 font_family,
                 string_format,
+                left_format,
                 measure_bmp,
                 measure_gfx,
                 _measure_buf: measure_buf,
@@ -171,6 +186,37 @@ impl GdiPlusText {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn draw_left_text(
+        &self,
+        pixels: &mut [u32],
+        width: u32,
+        height: u32,
+        text: &str,
+        rect: DockRectF,
+        font_size_px: f32,
+        bold: bool,
+        color_argb: u32,
+    ) {
+        let fmt = if !self.left_format.is_null() {
+            self.left_format
+        } else {
+            self.string_format
+        };
+        self.draw_formatted_text(
+            pixels,
+            width,
+            height,
+            text,
+            rect,
+            font_size_px,
+            bold,
+            color_argb,
+            0,
+            fmt,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_widget_text(
         &self,
         pixels: &mut [u32],
@@ -182,6 +228,34 @@ impl GdiPlusText {
         bold: bool,
         color_argb: u32,
         drop_shadow_alpha: u8,
+    ) {
+        self.draw_formatted_text(
+            pixels,
+            width,
+            height,
+            text,
+            rect,
+            font_size_px,
+            bold,
+            color_argb,
+            drop_shadow_alpha,
+            self.string_format,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_formatted_text(
+        &self,
+        pixels: &mut [u32],
+        width: u32,
+        height: u32,
+        text: &str,
+        rect: DockRectF,
+        font_size_px: f32,
+        bold: bool,
+        color_argb: u32,
+        drop_shadow_alpha: u8,
+        format: *mut GpStringFormat,
     ) {
         if self.token == 0
             || self.font_family.is_null()
@@ -238,7 +312,7 @@ impl GdiPlusText {
                                 len,
                                 font,
                                 &sh_rect,
-                                self.string_format,
+                                format,
                                 sh_brush as *const GpBrush,
                             );
                             GdipDeleteBrush(sh_brush as *mut GpBrush);
@@ -259,7 +333,7 @@ impl GdiPlusText {
                             len,
                             font,
                             &layout_rect,
-                            self.string_format,
+                            format,
                             brush as *const GpBrush,
                         );
                         GdipDeleteBrush(brush as *mut GpBrush);
@@ -281,6 +355,9 @@ impl Drop for GdiPlusText {
             }
             if !self.measure_bmp.is_null() {
                 GdipDisposeImage(self.measure_bmp as *mut GpImage);
+            }
+            if !self.left_format.is_null() {
+                GdipDeleteStringFormat(self.left_format);
             }
             if !self.string_format.is_null() {
                 GdipDeleteStringFormat(self.string_format);

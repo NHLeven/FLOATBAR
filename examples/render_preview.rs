@@ -148,6 +148,7 @@ fn save_preview(path: &str, dark: bool) {
     let clock = ClockSnapshot::from_parts(2026, 12, 7, 1, 9, 7);
     let opts = MergeOptions {
         show_start: true,
+        show_wifi: true,
         show_bluetooth: true,
         show_taskbar_toggle: true,
         windows_taskbar_visible: !dark,

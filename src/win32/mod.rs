@@ -1,6 +1,7 @@
 pub mod app;
 pub mod dpi;
 pub mod icons;
+pub mod preview;
 pub mod startup;
 pub mod taskbar;
 pub mod text;

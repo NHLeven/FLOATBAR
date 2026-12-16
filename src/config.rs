@@ -67,6 +67,9 @@ fn default_true() -> bool {
 fn default_weather_location() -> String {
     "auto".to_string()
 }
+fn default_preview_hover_delay_ms() -> u32 {
+    420
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct DockConfig {
@@ -101,7 +104,13 @@ pub struct DockConfig {
     #[serde(default = "default_true")]
     pub show_tooltips: bool,
     #[serde(default = "default_true")]
+    pub show_window_previews: bool,
+    #[serde(default = "default_preview_hover_delay_ms")]
+    pub preview_hover_delay_ms: u32,
+    #[serde(default = "default_true")]
     pub show_start_button: bool,
+    #[serde(default = "default_true")]
+    pub show_wifi_button: bool,
     #[serde(default = "default_true")]
     pub show_bluetooth_button: bool,
     #[serde(default = "default_true")]
@@ -140,7 +149,10 @@ impl Default for DockConfig {
             icon_spacing: default_icon_spacing(),
             show_running_dots: true,
             show_tooltips: true,
+            show_window_previews: true,
+            preview_hover_delay_ms: default_preview_hover_delay_ms(),
             show_start_button: true,
+            show_wifi_button: true,
             show_bluetooth_button: true,
             show_taskbar_toggle_button: true,
             show_weather_widget: true,
@@ -163,6 +175,7 @@ impl DockConfig {
         self.pill_padding_x = self.pill_padding_x.clamp(4.0, 32.0);
         self.pill_padding_y = self.pill_padding_y.clamp(4.0, 24.0);
         self.icon_spacing = self.icon_spacing.clamp(2.0, 24.0);
+        self.preview_hover_delay_ms = self.preview_hover_delay_ms.clamp(150, 2500);
         if self.weather_location.trim().is_empty() {
             self.weather_location = default_weather_location();
         }
@@ -467,12 +480,15 @@ mod tests {
         assert_eq!(cfg.magnification, 1.55);
         assert!(cfg.show_running_dots);
         assert!(cfg.show_tooltips);
+        assert!(cfg.show_window_previews);
+        assert_eq!(cfg.preview_hover_delay_ms, 420);
         assert!(cfg.show_recycle_bin);
         assert!(cfg.show_desktop_button);
         assert_eq!(cfg.monitor_index, None);
         assert!(cfg.hide_all_monitor_taskbars);
         assert!(cfg.reclaim_taskbar_work_area);
         assert!(cfg.show_start_button);
+        assert!(cfg.show_wifi_button);
         assert!(cfg.show_bluetooth_button);
         assert!(cfg.show_taskbar_toggle_button);
         assert!(cfg.show_weather_widget);
@@ -491,6 +507,7 @@ mod tests {
             pill_padding_x: 100.0,
             pill_padding_y: 0.0,
             icon_spacing: 99.0,
+            preview_hover_delay_ms: 20,
             ..DockConfig::default()
         };
         cfg.clamp_values();
@@ -502,6 +519,7 @@ mod tests {
         assert_eq!(cfg.pill_padding_x, 32.0);
         assert_eq!(cfg.pill_padding_y, 4.0);
         assert_eq!(cfg.icon_spacing, 24.0);
+        assert_eq!(cfg.preview_hover_delay_ms, 150);
     }
 
     #[test]

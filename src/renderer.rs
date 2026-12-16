@@ -1,4 +1,4 @@
-use crate::layout::{ComputedLayout, RectF, TooltipLayout};
+use crate::layout::{ComputedLayout, PreviewPopupLayout, RectF, TooltipLayout};
 use crate::model::{blend_over_premul, premul_bgra, IconImage};
 
 #[derive(Clone, Copy, Debug)]
@@ -646,11 +646,266 @@ fn draw_tooltip_bubble(
     }
 }
 
+#[inline]
+fn sd_segment_2d(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let denom = (bax * bax + bay * bay).max(1e-6);
+    let h = ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0);
+    (pax - bax * h).hypot(pay - bay * h)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rounded_rect_fill_border(
+    pixels: &mut [u32],
+    width: u32,
+    height: u32,
+    rect: RectF,
+    radius: f32,
+    fill_rgba: (u8, u8, u8, u8),
+    border_rgba: (u8, u8, u8, u8),
+    border_w: f32,
+) {
+    let pad = (border_w + 1.5).ceil();
+    let x0 = (rect.x - pad).floor().max(0.0) as u32;
+    let y0 = (rect.y - pad).floor().max(0.0) as u32;
+    let x1 = (rect.right() + pad).ceil().min(width as f32) as u32;
+    let y1 = (rect.bottom() + pad).ceil().min(height as f32) as u32;
+
+    for y in y0..y1 {
+        let fy = y as f32 + 0.5;
+        let row = (y * width) as usize;
+        for x in x0..x1 {
+            let fx = x as f32 + 0.5;
+            let sdf = sd_rounded_box(fx, fy, rect, radius);
+            let mut px = pixels[row + x as usize];
+
+            if fill_rgba.3 > 0 {
+                let cov = smooth_cov(sdf);
+                if cov > 0.0 {
+                    let a = (fill_rgba.3 as f32 * cov).round().clamp(0.0, 255.0) as u8;
+                    if a > 0 {
+                        px = blend_over_premul(
+                            px,
+                            premul_bgra(fill_rgba.0, fill_rgba.1, fill_rgba.2, a),
+                        );
+                    }
+                }
+            }
+
+            if border_rgba.3 > 0 && border_w > 0.05 {
+                let b_dist = (sdf + border_w * 0.35).abs();
+                if b_dist < border_w {
+                    let b_cov = (1.0 - b_dist / border_w).clamp(0.0, 1.0);
+                    let ba = (border_rgba.3 as f32 * b_cov).round().clamp(0.0, 255.0) as u8;
+                    if ba > 0 {
+                        px = blend_over_premul(
+                            px,
+                            premul_bgra(border_rgba.0, border_rgba.1, border_rgba.2, ba),
+                        );
+                    }
+                }
+            }
+
+            pixels[row + x as usize] = px;
+        }
+    }
+}
+
+/// Renders the opaque glass card surface for the live Window Preview Popup
+/// (card frames, active/hover accents, header icons, close buttons, and fallback thumbnail wells).
+#[allow(clippy::too_many_arguments)]
+pub fn render_preview_popup_surface(
+    pixels: &mut [u32],
+    popup: &PreviewPopupLayout,
+    app_icon: Option<&IconImage>,
+    hovered_card: Option<usize>,
+    hovered_close: Option<usize>,
+    palette: &ThemePalette,
+    dpi_scale: f32,
+) {
+    let width = popup.width;
+    let height = popup.height;
+    let expected = (width as usize) * (height as usize);
+    if pixels.len() < expected || width == 0 || height == 0 {
+        return;
+    }
+    let dpi = dpi_scale.max(0.75);
+
+    // 1. Opaque backdrop gradient matching Dark/Light Glass theme
+    let ((tr, tg, tb), (br, bg, bb), outer_border) = if palette.is_dark {
+        ((30u8, 34u8, 45u8), (20u8, 23u8, 31u8), (255u8, 255u8, 255u8, 44u8))
+    } else {
+        ((249u8, 251u8, 255u8), (235u8, 240u8, 248u8), (28u8, 38u8, 56u8, 42u8))
+    };
+
+    let h_f = (height.max(1)) as f32;
+    for y in 0..height {
+        let ty = (y as f32 + 0.5) / h_f;
+        let r = lerp_f32(tr as f32, br as f32, ty).round().clamp(0.0, 255.0) as u8;
+        let g = lerp_f32(tg as f32, bg as f32, ty).round().clamp(0.0, 255.0) as u8;
+        let b = lerp_f32(tb as f32, bb as f32, ty).round().clamp(0.0, 255.0) as u8;
+        let px = premul_bgra(r, g, b, 255);
+        let row = (y * width) as usize;
+        pixels[row..row + width as usize].fill(px);
+    }
+
+    draw_rounded_rect_fill_border(
+        pixels,
+        width,
+        height,
+        RectF::new(0.5, 0.5, width as f32 - 1.0, height as f32 - 1.0),
+        popup.corner_radius,
+        (0, 0, 0, 0),
+        outer_border,
+        1.1 * dpi,
+    );
+
+    // 2. Individual window preview cards
+    let card_radius = (9.0 * dpi).round();
+    let thumb_radius = (6.0 * dpi).round();
+
+    for card in &popup.cards {
+        let is_hov = hovered_card == Some(card.index);
+        let is_close_hov = hovered_close == Some(card.index);
+
+        let (card_fill, card_border, border_w) = if palette.is_dark {
+            if is_hov {
+                ((255, 255, 255, 34), (96, 178, 255, 205), 1.35 * dpi)
+            } else if card.is_active {
+                ((72, 148, 255, 24), (88, 166, 255, 132), 1.15 * dpi)
+            } else {
+                ((255, 255, 255, 14), (255, 255, 255, 34), 1.0 * dpi)
+            }
+        } else if is_hov {
+            ((255, 255, 255, 220), (36, 122, 236, 195), 1.35 * dpi)
+        } else if card.is_active {
+            ((232, 242, 255, 195), (42, 128, 238, 138), 1.15 * dpi)
+        } else {
+            ((255, 255, 255, 155), (28, 38, 56, 28), 1.0 * dpi)
+        };
+
+        draw_rounded_rect_fill_border(
+            pixels,
+            width,
+            height,
+            card.card_rect,
+            card_radius,
+            card_fill,
+            card_border,
+            border_w,
+        );
+
+        // Thumbnail screen well (serves as letterbox backdrop & fallback when window has no DWM surface)
+        let (well_fill, well_border) = if palette.is_dark {
+            ((12, 14, 20, 235), (255, 255, 255, 24))
+        } else {
+            ((216, 223, 235, 235), (24, 32, 48, 24))
+        };
+        draw_rounded_rect_fill_border(
+            pixels,
+            width,
+            height,
+            card.thumb_rect,
+            thumb_radius,
+            well_fill,
+            well_border,
+            0.95 * dpi,
+        );
+
+        if let Some(icon) = app_icon {
+            blit_icon_high_quality(pixels, width, height, icon, card.icon_rect);
+            let fb_sz = (34.0 * dpi).round().min(card.thumb_rect.h * 0.52);
+            let fb_rect = RectF::new(
+                card.thumb_rect.center_x() - fb_sz * 0.5,
+                card.thumb_rect.center_y() - fb_sz * 0.5,
+                fb_sz,
+                fb_sz,
+            );
+            blit_icon_high_quality(pixels, width, height, icon, fb_rect);
+        }
+
+        // Close `×` button in card header
+        if is_close_hov {
+            draw_rounded_rect_fill_border(
+                pixels,
+                width,
+                height,
+                card.close_rect,
+                (5.5 * dpi).round(),
+                (228, 62, 62, 244),
+                (255, 160, 160, 90),
+                0.9 * dpi,
+            );
+        } else if is_hov {
+            let subtle = if palette.is_dark {
+                (255, 255, 255, 26)
+            } else {
+                (20, 28, 42, 18)
+            };
+            draw_rounded_rect_fill_border(
+                pixels,
+                width,
+                height,
+                card.close_rect,
+                (5.5 * dpi).round(),
+                subtle,
+                (0, 0, 0, 0),
+                0.0,
+            );
+        }
+
+        let x_col = if is_close_hov {
+            (255u8, 255u8, 255u8, 252u8)
+        } else if palette.is_dark {
+            if is_hov {
+                (232, 238, 248, 224)
+            } else {
+                (180, 190, 208, 150)
+            }
+        } else if is_hov {
+            (32, 40, 56, 220)
+        } else {
+            (86, 98, 118, 150)
+        };
+
+        let ccx = card.close_rect.center_x();
+        let ccy = card.close_rect.center_y();
+        let arm = (3.8 * dpi).max(2.5);
+        let stroke = (0.85 * dpi).max(0.65);
+        let x0 = card.close_rect.x.floor().max(0.0) as u32;
+        let y0 = card.close_rect.y.floor().max(0.0) as u32;
+        let x1 = card.close_rect.right().ceil().min(width as f32) as u32;
+        let y1 = card.close_rect.bottom().ceil().min(height as f32) as u32;
+        for y in y0..y1 {
+            let fy = y as f32 + 0.5;
+            let row = (y * width) as usize;
+            for x in x0..x1 {
+                let fx = x as f32 + 0.5;
+                let d1 = sd_segment_2d(fx, fy, ccx - arm, ccy - arm, ccx + arm, ccy + arm) - stroke;
+                let d2 = sd_segment_2d(fx, fy, ccx - arm, ccy + arm, ccx + arm, ccy - arm) - stroke;
+                let cov = smooth_cov(d1.min(d2));
+                if cov > 0.0 {
+                    let a = (x_col.3 as f32 * cov).round().clamp(0.0, 255.0) as u8;
+                    if a > 0 {
+                        pixels[row + x as usize] = blend_over_premul(
+                            pixels[row + x as usize],
+                            premul_bgra(x_col.0, x_col.1, x_col.2, a),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::DockConfig;
-    use crate::layout::DockAnimator;
+    use crate::layout::{compute_preview_popup_layout, DockAnimator};
     use crate::model::{unpack_bgra, DockItem, DockItemKind};
     use std::sync::Arc;
 
@@ -703,6 +958,32 @@ mod tests {
             let cx = (layout.pill_rect.center_x() as u32).min(w - 1);
             let cy = (layout.pill_rect.center_y() as u32).min(h - 1);
             assert!(((buf[(cy * w + cx) as usize] >> 24) & 0xFF) > 100);
+        }
+    }
+
+    #[test]
+    fn preview_popup_surface_renders_valid_opaque_premul_pixels() {
+        let wins = vec![(1, "Window A".to_string()), (2, "Window B".to_string())];
+        let popup = compute_preview_popup_layout(&wins, 1, 600.0, 920.0, 0, 0, 1920, 1.0)
+            .expect("preview layout");
+        let icon = IconImage::procedural_app_badge("Chrome", 3, 64);
+        let mut buf = vec![0u32; (popup.width * popup.height) as usize];
+
+        for palette in [ThemePalette::dark(), ThemePalette::light()] {
+            render_preview_popup_surface(
+                &mut buf,
+                &popup,
+                Some(&icon),
+                Some(0),
+                Some(1),
+                &palette,
+                1.0,
+            );
+            for &px in &buf {
+                let (r, g, b, a) = unpack_bgra(px);
+                assert_eq!(a, 255);
+                assert!(r <= a && g <= a && b <= a);
+            }
         }
     }
 }

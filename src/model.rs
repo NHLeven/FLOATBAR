@@ -420,6 +420,86 @@ impl IconImage {
         }
     }
 
+    pub fn wifi_icon(size: u32) -> Self {
+        let size = size.max(16);
+        let mut pixels = vec![0u32; (size * size) as usize];
+        let s = size as f32;
+        let cx = s * 0.5;
+        let cy = s * 0.5;
+        let half = s * 0.44;
+        let radius = s * 0.21;
+
+        // 42-degree half-cone for crisp concentric Wi-Fi waves
+        let sin_t = 42.0_f32.to_radians().sin();
+        let cos_t = 42.0_f32.to_radians().cos();
+        let origin_y = cy + s * 0.175;
+        let stroke = s * 0.033;
+
+        for y in 0..size {
+            for x in 0..size {
+                let fx = x as f32 + 0.5;
+                let fy = y as f32 + 0.5;
+                let sdf = sd_rounded_box_px(fx, fy, cx, cy, half, half, radius);
+                let cov = smooth_cov(sdf);
+                if cov <= 0.0 {
+                    continue;
+                }
+
+                let ty = ((fy - (cy - half)) / (half * 2.0)).clamp(0.0, 1.0);
+                let tx = ((fx - (cx - half)) / (half * 2.0)).clamp(0.0, 1.0);
+                let mut r = lerp_u8(24, 10, ty) as f32 + tx * 8.0;
+                let mut g = lerp_u8(192, 118, ty) as f32;
+                let mut b = lerp_u8(238, 192, ty) as f32;
+
+                let sheen = (1.0 - ty * 2.1).max(0.0) * 0.20;
+                r += (255.0 - r) * sheen;
+                g += (255.0 - g) * sheen;
+                b += (255.0 - b) * sheen;
+
+                if sdf > -1.35 && sdf <= 0.0 {
+                    let rim = 0.28 * (1.0 - ty * 0.65);
+                    r += (255.0 - r) * rim;
+                    g += (255.0 - g) * rim;
+                    b += (255.0 - b) * rim;
+                }
+
+                // Exact round-capped upward circular arcs + base signal dot
+                let adx = (fx - cx).abs();
+                let dy = origin_y - fy;
+                let mut d_wifi = sd_circle_px(fx, fy, cx, origin_y, s * 0.044);
+                for arc_r in [s * 0.135, s * 0.232, s * 0.328] {
+                    let d_arc = if cos_t * adx <= sin_t * dy {
+                        (adx.hypot(dy) - arc_r).abs() - stroke
+                    } else {
+                        (adx - arc_r * sin_t).hypot(dy - arc_r * cos_t) - stroke
+                    };
+                    d_wifi = d_wifi.min(d_arc);
+                }
+
+                let wcov = smooth_cov(d_wifi);
+                if wcov > 0.0 {
+                    r = r * (1.0 - wcov) + 250.0 * wcov;
+                    g = g * (1.0 - wcov) + 254.0 * wcov;
+                    b = b * (1.0 - wcov) + 255.0 * wcov;
+                }
+
+                let a = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
+                pixels[(y * size + x) as usize] = premul_bgra(
+                    r.round().clamp(0.0, 255.0) as u8,
+                    g.round().clamp(0.0, 255.0) as u8,
+                    b.round().clamp(0.0, 255.0) as u8,
+                    a,
+                );
+            }
+        }
+
+        Self {
+            width: size,
+            height: size,
+            bgra_premul: pixels,
+        }
+    }
+
     pub fn taskbar_toggle_icon(size: u32, windows_taskbar_visible: bool) -> Self {
         let size = size.max(16);
         let mut pixels = vec![0u32; (size * size) as usize];
@@ -978,6 +1058,7 @@ pub enum DockItemKind {
         is_active: bool,
     },
     Separator,
+    Wifi,
     Bluetooth,
     ToggleTaskbar {
         windows_taskbar_visible: bool,
@@ -1053,9 +1134,188 @@ pub fn normalize_app_key(path_or_name: &str) -> String {
     }
 }
 
+/// Maps Windows launcher stubs, localized UWP titles, and common shortcut names
+/// to the same canonical app key as their actual running process so pinned icons
+/// match in-place instead of spawning duplicate running icons that shift the dock.
+pub fn canonical_app_key(path_or_name: &str) -> String {
+    let norm = normalize_app_key(path_or_name);
+    match norm.as_str() {
+        "wt" | "windowsterminal" | "windows terminal" => "windowsterminal".to_string(),
+        "ms-settings:" | "ms-settings" | "systemsettings" | "uwp:settings" | "uwp:cài đặt" => {
+            "ms-settings".to_string()
+        }
+        "microsoft edge" | "msedge" => "msedge".to_string(),
+        "google chrome" | "chrome" => "chrome".to_string(),
+        "visual studio code" | "vs code" | "vscode" | "code" => "code".to_string(),
+        "file explorer" | "windows explorer" | "explorer" => "explorer".to_string(),
+        "mozilla firefox" | "firefox" => "firefox".to_string(),
+        "brave browser" | "brave" => "brave".to_string(),
+        "windows powershell" | "powershell" => "powershell".to_string(),
+        _ => norm,
+    }
+}
+
+/// Pure safe MS-SHLLINK (`.lnk`) LinkInfo parser that extracts the target executable path
+/// when a user drags or pins a `.lnk` shortcut file onto FloatDock.
+pub fn parse_lnk_target_path(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 0x4C {
+        return None;
+    }
+    let header_size = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?);
+    if header_size != 0x4C {
+        return None;
+    }
+    let flags = u32::from_le_bytes(bytes.get(20..24)?.try_into().ok()?);
+    let has_id_list = (flags & 0x01) != 0;
+    let has_link_info = (flags & 0x02) != 0;
+    if !has_link_info {
+        return None;
+    }
+
+    let mut pos = 0x4Cusize;
+    if has_id_list {
+        let id_len = u16::from_le_bytes(bytes.get(pos..pos + 2)?.try_into().ok()?) as usize;
+        pos = pos.checked_add(2)?.checked_add(id_len)?;
+    }
+
+    let li_size = u32::from_le_bytes(bytes.get(pos..pos + 4)?.try_into().ok()?) as usize;
+    let li_hdr_size = u32::from_le_bytes(bytes.get(pos + 4..pos + 8)?.try_into().ok()?) as usize;
+    let li_flags = u32::from_le_bytes(bytes.get(pos + 8..pos + 12)?.try_into().ok()?);
+    if li_size < 0x1C || (li_flags & 0x01) == 0 || pos.checked_add(li_size)? > bytes.len() {
+        return None;
+    }
+
+    // Prefer Unicode LocalBasePath when LinkInfoHeaderSize >= 0x24
+    if li_hdr_size >= 0x24 {
+        let uni_off =
+            u32::from_le_bytes(bytes.get(pos + 0x1C..pos + 0x20)?.try_into().ok()?) as usize;
+        if uni_off > 0 && uni_off < li_size {
+            let start = pos + uni_off;
+            let end = pos + li_size;
+            let mut u16s = Vec::new();
+            let mut cur = start;
+            while cur + 1 < end {
+                let ch = u16::from_le_bytes([bytes[cur], bytes[cur + 1]]);
+                if ch == 0 {
+                    break;
+                }
+                u16s.push(ch);
+                cur += 2;
+            }
+            if !u16s.is_empty() {
+                return Some(String::from_utf16_lossy(&u16s));
+            }
+        }
+    }
+
+    let ansi_off = u32::from_le_bytes(bytes.get(pos + 0x10..pos + 0x14)?.try_into().ok()?) as usize;
+    if ansi_off > 0 && ansi_off < li_size {
+        let slice = &bytes[pos + ansi_off..pos + li_size];
+        let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        if nul > 0 {
+            return Some(String::from_utf8_lossy(&slice[..nul]).into_owned());
+        }
+    }
+    None
+}
+
+pub fn pinned_app_key(p: &PinnedApp) -> String {
+    let trimmed = p.path.trim().trim_matches('"');
+    if trimmed.to_ascii_lowercase().ends_with(".lnk") {
+        if let Ok(bytes) = std::fs::read(trimmed) {
+            if let Some(target) = parse_lnk_target_path(&bytes) {
+                let k = canonical_app_key(&target);
+                if !k.is_empty() {
+                    return k;
+                }
+            }
+        }
+    }
+    let k = canonical_app_key(&p.path);
+    if k.is_empty() {
+        canonical_app_key(&p.name)
+    } else {
+        k
+    }
+}
+
+/// Preserves stable first-seen session ordering for both running app groups AND
+/// individual windows inside each app group so that focusing, opening, or switching
+/// windows/tabs never scrambles dock icon positions or preview card positions.
+pub fn stabilize_running_groups(
+    groups: &mut Vec<RunningAppGroup>,
+    running_order: &mut Vec<String>,
+    window_orders: &mut HashMap<String, Vec<isize>>,
+) {
+    // 1. Canonicalize keys and coalesce any groups sharing a canonical key
+    let mut coalesced: Vec<RunningAppGroup> = Vec::with_capacity(groups.len());
+    let mut idx_by_key: HashMap<String, usize> = HashMap::with_capacity(groups.len());
+    for mut g in groups.drain(..) {
+        g.key = canonical_app_key(&g.key);
+        if let Some(&idx) = idx_by_key.get(&g.key) {
+            let existing = &mut coalesced[idx];
+            for (h, t) in g.window_titles {
+                if !existing.hwnds.contains(&h) {
+                    existing.hwnds.push(h);
+                    existing.window_titles.push((h, t));
+                }
+            }
+            if g.is_active {
+                existing.is_active = true;
+                existing.title = g.title;
+            }
+            if existing.icon.is_none() {
+                existing.icon = g.icon;
+            }
+        } else {
+            idx_by_key.insert(g.key.clone(), coalesced.len());
+            coalesced.push(g);
+        }
+    }
+
+    // 2. Update persistent app-level order (remove closed apps, append newly opened apps at end)
+    running_order.retain(|k| idx_by_key.contains_key(k));
+    for g in &coalesced {
+        if !running_order.iter().any(|k| k == &g.key) {
+            running_order.push(g.key.clone());
+        }
+    }
+
+    let order_lookup: HashMap<&str, usize> = running_order
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.as_str(), i))
+        .collect();
+    coalesced.sort_by_key(|g| order_lookup.get(g.key.as_str()).copied().unwrap_or(usize::MAX));
+
+    // 3. Stabilize per-app window order so window preview cards never swap when switching tabs/windows
+    window_orders.retain(|k, _| idx_by_key.contains_key(k));
+    for g in &mut coalesced {
+        let w_order = window_orders.entry(g.key.clone()).or_default();
+        w_order.retain(|h| g.hwnds.contains(h));
+        for &h in &g.hwnds {
+            if !w_order.contains(&h) {
+                w_order.push(h);
+            }
+        }
+        let pos_map: HashMap<isize, usize> = w_order
+            .iter()
+            .enumerate()
+            .map(|(i, &h)| (h, i))
+            .collect();
+        g.hwnds
+            .sort_by_key(|h| pos_map.get(h).copied().unwrap_or(usize::MAX));
+        g.window_titles
+            .sort_by_key(|(h, _)| pos_map.get(h).copied().unwrap_or(usize::MAX));
+    }
+
+    *groups = coalesced;
+}
+
 #[derive(Clone)]
 pub struct UtilIconSet {
     pub start: Arc<IconImage>,
+    pub wifi: Arc<IconImage>,
     pub bluetooth: Arc<IconImage>,
     pub taskbar_on: Arc<IconImage>,
     pub taskbar_off: Arc<IconImage>,
@@ -1069,6 +1329,7 @@ impl Default for UtilIconSet {
     fn default() -> Self {
         Self {
             start: Arc::new(IconImage::start_menu_icon(64)),
+            wifi: Arc::new(IconImage::wifi_icon(64)),
             bluetooth: Arc::new(IconImage::bluetooth_icon(64)),
             taskbar_on: Arc::new(IconImage::taskbar_toggle_icon(64, true)),
             taskbar_off: Arc::new(IconImage::taskbar_toggle_icon(64, false)),
@@ -1082,6 +1343,7 @@ impl Default for UtilIconSet {
 
 pub struct MergeOptions<'a> {
     pub show_start: bool,
+    pub show_wifi: bool,
     pub show_bluetooth: bool,
     pub show_taskbar_toggle: bool,
     pub windows_taskbar_visible: bool,
@@ -1103,10 +1365,11 @@ pub fn merge_dock_items(
     opts: &MergeOptions<'_>,
     util_icons: &UtilIconSet,
 ) -> Vec<DockItem> {
-    let mut items = Vec::with_capacity(pinned.len() + running.len() + 10);
+    let mut items = Vec::with_capacity(pinned.len() + running.len() + 11);
     let mut running_by_key: HashMap<String, &RunningAppGroup> = HashMap::new();
     for group in running {
-        running_by_key.entry(group.key.clone()).or_insert(group);
+        let ckey = canonical_app_key(&group.key);
+        running_by_key.entry(ckey).or_insert(group);
     }
 
     if opts.show_start {
@@ -1131,7 +1394,7 @@ pub fn merge_dock_items(
     let mut matched_keys = HashSet::new();
 
     for (idx, p) in pinned.iter().enumerate() {
-        let key = normalize_app_key(&p.path);
+        let key = pinned_app_key(p);
         let run_match = running_by_key.get(&key).copied();
         if run_match.is_some() {
             matched_keys.insert(key.clone());
@@ -1140,6 +1403,7 @@ pub fn merge_dock_items(
         let icon = pinned_icons
             .get(&key)
             .cloned()
+            .or_else(|| pinned_icons.get(&normalize_app_key(&p.path)).cloned())
             .or_else(|| run_match.and_then(|r| r.icon.clone()))
             .or_else(|| Some(Arc::new(IconImage::procedural_app_badge(&p.name, idx as u32, 64))));
 
@@ -1164,7 +1428,7 @@ pub fn merge_dock_items(
 
     let unpinned_running: Vec<&RunningAppGroup> = running
         .iter()
-        .filter(|r| !matched_keys.contains(&r.key))
+        .filter(|r| !matched_keys.contains(&canonical_app_key(&r.key)))
         .collect();
 
     if !unpinned_running.is_empty() && !pinned.is_empty() {
@@ -1178,15 +1442,16 @@ pub fn merge_dock_items(
     }
 
     for (idx, group) in unpinned_running.into_iter().enumerate() {
+        let ckey = canonical_app_key(&group.key);
         let icon = group
             .icon
             .clone()
             .or_else(|| Some(Arc::new(IconImage::procedural_app_badge(&group.title, idx as u32 + 17, 64))));
         items.push(DockItem {
-            id: format!("run:{}", group.key),
+            id: format!("run:{ckey}"),
             title: group.title.clone(),
             kind: DockItemKind::App {
-                key: group.key.clone(),
+                key: ckey,
                 path: group.exe_path.clone(),
                 args: None,
                 pinned: false,
@@ -1199,7 +1464,8 @@ pub fn merge_dock_items(
         });
     }
 
-    let has_right_section = opts.show_bluetooth
+    let has_right_section = opts.show_wifi
+        || opts.show_bluetooth
         || opts.show_taskbar_toggle
         || opts.show_weather
         || opts.show_clock
@@ -1212,6 +1478,16 @@ pub fn merge_dock_items(
             title: String::new(),
             kind: DockItemKind::Separator,
             icon: None,
+            width_ratio: 1.0,
+        });
+    }
+
+    if opts.show_wifi {
+        items.push(DockItem {
+            id: "util:wifi".to_string(),
+            title: "Wi-Fi & Mạng không dây".to_string(),
+            kind: DockItemKind::Wifi,
+            icon: Some(util_icons.wifi.clone()),
             width_ratio: 1.0,
         });
     }
@@ -1323,6 +1599,13 @@ mod tests {
             "code"
         );
         assert_eq!(normalize_app_key("ms-settings:"), "ms-settings:");
+        assert_eq!(canonical_app_key("wt.exe"), "windowsterminal");
+        assert_eq!(canonical_app_key("WindowsTerminal.exe"), "windowsterminal");
+        assert_eq!(canonical_app_key("ms-settings:"), "ms-settings");
+        assert_eq!(canonical_app_key("uwp:settings"), "ms-settings");
+        assert_eq!(canonical_app_key("uwp:cài đặt"), "ms-settings");
+        assert_eq!(canonical_app_key(r"C:\Users\Me\Desktop\Google Chrome.lnk"), "chrome");
+        assert_eq!(canonical_app_key(r"C:\Users\Me\Desktop\Visual Studio Code.lnk"), "code");
     }
 
     #[test]
@@ -1335,8 +1618,8 @@ mod tests {
                 icon_path: None,
             },
             PinnedApp {
-                name: "Edge".to_string(),
-                path: r"C:\Program Files\Edge\msedge.exe".to_string(),
+                name: "Terminal".to_string(),
+                path: r"C:\Users\Me\AppData\Local\Microsoft\WindowsApps\wt.exe".to_string(),
                 args: None,
                 icon_path: None,
             },
@@ -1355,6 +1638,15 @@ mod tests {
                 icon: None,
             },
             RunningAppGroup {
+                key: "windowsterminal".to_string(),
+                title: "Windows PowerShell".to_string(),
+                exe_path: r"C:\Program Files\WindowsApps\WindowsTerminal.exe".to_string(),
+                hwnds: vec![150],
+                window_titles: vec![(150, "Windows PowerShell".to_string())],
+                is_active: false,
+                icon: None,
+            },
+            RunningAppGroup {
                 key: "code".to_string(),
                 title: "VS Code".to_string(),
                 exe_path: r"C:\Apps\Code.exe".to_string(),
@@ -1370,6 +1662,7 @@ mod tests {
         let clock = ClockSnapshot::from_parts(2026, 12, 7, 1, 9, 7);
         let opts = MergeOptions {
             show_start: true,
+            show_wifi: true,
             show_bluetooth: true,
             show_taskbar_toggle: true,
             windows_taskbar_visible: true,
@@ -1385,24 +1678,106 @@ mod tests {
         };
         let merged = merge_dock_items(&pinned, &running, &HashMap::new(), &opts, &util_icons);
 
-        // Start, Sep, Explorer(2 windows), Edge, Sep, Code, Sep, BT, TaskbarToggle, Weather, Clock, Desktop, Trash = 13
-        assert_eq!(merged.len(), 13);
+        // Start, Sep, Explorer(2w), Terminal(1w matched from wt.exe -> windowsterminal!), Sep, Code, Sep, Wifi, BT, TaskbarToggle, Weather, Clock, Desktop, Trash = 14
+        assert_eq!(merged.len(), 14);
         assert!(matches!(merged[0].kind, DockItemKind::StartMenu));
         assert!(merged[1].is_separator());
         assert!(merged[2].is_running());
         assert_eq!(merged[2].window_count(), 2);
         assert!(merged[2].is_active());
-        assert!(!merged[3].is_running());
+        // Terminal matched in-place without spawning a duplicate icon!
+        assert!(merged[3].is_running());
+        assert_eq!(merged[3].window_count(), 1);
         assert!(merged[4].is_separator());
         assert!(merged[5].is_running());
         assert!(merged[6].is_separator());
-        assert!(matches!(merged[7].kind, DockItemKind::Bluetooth));
-        assert!(matches!(merged[8].kind, DockItemKind::ToggleTaskbar { .. }));
-        assert!(matches!(merged[9].kind, DockItemKind::Weather { .. }));
-        assert!(matches!(merged[10].kind, DockItemKind::Clock { .. }));
-        assert!((merged[10].width_ratio - 1.36).abs() < 0.01);
-        assert!(matches!(merged[11].kind, DockItemKind::ShowDesktop));
-        assert!(matches!(merged[12].kind, DockItemKind::RecycleBin));
+        assert!(matches!(merged[7].kind, DockItemKind::Wifi));
+        assert!(matches!(merged[8].kind, DockItemKind::Bluetooth));
+        assert!(matches!(merged[9].kind, DockItemKind::ToggleTaskbar { .. }));
+        assert!(matches!(merged[10].kind, DockItemKind::Weather { .. }));
+        assert!(matches!(merged[11].kind, DockItemKind::Clock { .. }));
+        assert!((merged[11].width_ratio - 1.36).abs() < 0.01);
+        assert!(matches!(merged[12].kind, DockItemKind::ShowDesktop));
+        assert!(matches!(merged[13].kind, DockItemKind::RecycleBin));
+    }
+
+    #[test]
+    fn stabilize_running_groups_keeps_icon_and_window_positions_fixed_on_z_order_changes() {
+        let mut running_order = Vec::new();
+        let mut window_orders = HashMap::new();
+
+        // Initial Z-order scan: Discord (windows 10, 11), Spotify (20), Steam (30)
+        let mut scan1 = vec![
+            RunningAppGroup {
+                key: "discord".to_string(),
+                title: "Discord".to_string(),
+                exe_path: "Discord.exe".to_string(),
+                hwnds: vec![10, 11],
+                window_titles: vec![(10, "General".to_string()), (11, "Voice".to_string())],
+                is_active: true,
+                icon: None,
+            },
+            RunningAppGroup {
+                key: "spotify".to_string(),
+                title: "Spotify".to_string(),
+                exe_path: "Spotify.exe".to_string(),
+                hwnds: vec![20],
+                window_titles: vec![(20, "Spotify".to_string())],
+                is_active: false,
+                icon: None,
+            },
+            RunningAppGroup {
+                key: "steam".to_string(),
+                title: "Steam".to_string(),
+                exe_path: "steam.exe".to_string(),
+                hwnds: vec![30],
+                window_titles: vec![(30, "Steam".to_string())],
+                is_active: false,
+                icon: None,
+            },
+        ];
+        stabilize_running_groups(&mut scan1, &mut running_order, &mut window_orders);
+        let keys1: Vec<&str> = scan1.iter().map(|g| g.key.as_str()).collect();
+        assert_eq!(keys1, vec!["discord", "spotify", "steam"]);
+
+        // Now user focuses Steam and clicks Discord's 2nd window (11 moves ahead of 10 in EnumWindows Z-order)
+        let mut scan2 = vec![
+            RunningAppGroup {
+                key: "steam".to_string(),
+                title: "Steam".to_string(),
+                exe_path: "steam.exe".to_string(),
+                hwnds: vec![30],
+                window_titles: vec![(30, "Steam".to_string())],
+                is_active: true,
+                icon: None,
+            },
+            RunningAppGroup {
+                key: "discord".to_string(),
+                title: "Discord".to_string(),
+                exe_path: "Discord.exe".to_string(),
+                hwnds: vec![11, 10],
+                window_titles: vec![(11, "Voice".to_string()), (10, "General".to_string())],
+                is_active: false,
+                icon: None,
+            },
+            RunningAppGroup {
+                key: "spotify".to_string(),
+                title: "Spotify".to_string(),
+                exe_path: "Spotify.exe".to_string(),
+                hwnds: vec![20],
+                window_titles: vec![(20, "Spotify".to_string())],
+                is_active: false,
+                icon: None,
+            },
+        ];
+        stabilize_running_groups(&mut scan2, &mut running_order, &mut window_orders);
+        let keys2: Vec<&str> = scan2.iter().map(|g| g.key.as_str()).collect();
+        // Icon order MUST remain identical!
+        assert_eq!(keys2, vec!["discord", "spotify", "steam"]);
+        // Window preview card order inside Discord MUST ALSO remain [10, 11]!
+        assert_eq!(scan2[0].hwnds, vec![10, 11]);
+        assert_eq!(scan2[0].window_titles[0].0, 10);
+        assert_eq!(scan2[0].window_titles[1].0, 11);
     }
 
     #[test]
@@ -1410,6 +1785,7 @@ mod tests {
         for icon in [
             IconImage::procedural_app_badge("Terminal", 1, 64),
             IconImage::start_menu_icon(64),
+            IconImage::wifi_icon(64),
             IconImage::bluetooth_icon(64),
             IconImage::taskbar_toggle_icon(64, true),
             IconImage::taskbar_toggle_icon(64, false),

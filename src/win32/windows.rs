@@ -1,10 +1,10 @@
-use crate::model::{normalize_app_key, RunningAppGroup};
+use crate::model::{canonical_app_key, normalize_app_key, RunningAppGroup};
 use crate::win32::dpi::MonitorInfo;
 use crate::win32::icons::IconCache;
 use crate::win32::{from_wide_slice, to_wide, OwnedHandle, OwnedWinEventHook};
 use std::collections::HashMap;
 use std::mem::{size_of, zeroed};
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows_sys::Win32::System::Threading::{
@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_LWIN,
 };
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::Shell::{SHEmptyRecycleBinW, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
@@ -110,6 +110,7 @@ fn is_ignored_shell_class(cls: &str) -> bool {
             | "Shell_SecondaryTrayWnd"
             | "Windows.UI.Core.CoreWindow"
             | "FloatDockWindowClass"
+            | "FloatDockPreviewWindowClass"
     )
 }
 
@@ -152,11 +153,12 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
 
     let base_key = normalize_app_key(&exe_path);
     let is_uwp = base_key == "applicationframehost";
-    let key = if is_uwp {
+    let raw_key = if is_uwp {
         format!("uwp:{}", title.trim().to_ascii_lowercase())
     } else {
         base_key
     };
+    let key = canonical_app_key(&raw_key);
 
     let is_active = hwnd == ctx.fg_hwnd;
     let hwnd_val = hwnd as isize;
@@ -218,7 +220,11 @@ pub fn is_foreground_overlapping_dock(
         let cls = get_window_class(fg);
         if matches!(
             cls.as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "FloatDockPreviewWindowClass"
         ) {
             return false;
         }
@@ -246,6 +252,10 @@ pub fn is_foreground_overlapping_dock(
 
         rect.bottom > (anchor_bottom - dock_zone_height)
     }
+}
+
+pub fn active_foreground_hwnd() -> isize {
+    unsafe { GetForegroundWindow() as isize }
 }
 
 unsafe fn force_focus_hwnd(target: HWND) {
@@ -313,14 +323,18 @@ pub fn activate_or_toggle_app(hwnds: &[isize]) {
     }
 }
 
-pub fn close_app_windows(hwnds: &[isize]) {
+pub fn close_single_window(hwnd_val: isize) {
     unsafe {
-        for &h in hwnds {
-            let hwnd = h as HWND;
-            if !hwnd.is_null() && IsWindow(hwnd) != 0 {
-                PostMessageW(hwnd, WM_CLOSE, 0, 0);
-            }
+        let hwnd = hwnd_val as HWND;
+        if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
+    }
+}
+
+pub fn close_app_windows(hwnds: &[isize]) {
+    for &h in hwnds {
+        close_single_window(h);
     }
 }
 
@@ -394,6 +408,12 @@ pub fn open_recycle_bin() {
     launch_app("explorer.exe", Some("shell:RecycleBinFolder"));
 }
 
+pub fn empty_recycle_bin(owner_hwnd: HWND) {
+    unsafe {
+        let _ = SHEmptyRecycleBinW(owner_hwnd, null(), 0);
+    }
+}
+
 pub fn open_windows_taskbar_settings() {
     launch_app("ms-settings:taskbar", None);
 }
@@ -402,8 +422,30 @@ pub fn open_bluetooth_settings() {
     launch_app("ms-settings:bluetooth", None);
 }
 
+pub fn open_wifi_flyout() {
+    unsafe {
+        let op = to_wide("open");
+        let uri = to_wide("ms-availablenetworks:");
+        let ret = ShellExecuteW(
+            null_mut(),
+            op.as_ptr(),
+            uri.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        );
+        if (ret as isize) <= 32 {
+            open_wifi_settings();
+        }
+    }
+}
+
 pub fn open_wifi_settings() {
     launch_app("ms-settings:network-wifi", None);
+}
+
+pub fn open_network_settings() {
+    launch_app("ms-settings:network", None);
 }
 
 pub fn open_sound_settings() {
