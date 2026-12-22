@@ -29,7 +29,9 @@ use crate::win32::tray::{
     CMD_AUTOHIDE_SMART, CMD_BT_CAST, CMD_BT_QUICK_SETTINGS, CMD_BT_SETTINGS, CMD_BT_SOUND,
     CMD_BT_WIFI, CMD_CLOCK_CALENDAR, CMD_CLOCK_SETTINGS, CMD_EXIT, CMD_INSTALL_CANONICAL,
     CMD_ITEM_ACTIVATE_OR_LAUNCH, CMD_ITEM_CLOSE_WINDOWS, CMD_ITEM_FOCUS_WINDOW_BASE,
-    CMD_ITEM_NEW_WINDOW, CMD_ITEM_TOGGLE_PIN, CMD_MONITOR_AUTO, CMD_MONITOR_BASE, CMD_OPEN_CONFIG,
+    CMD_ITEM_NEW_WINDOW, CMD_ITEM_TOGGLE_PIN, CMD_MONITOR_AUTO, CMD_MONITOR_BASE,
+    CMD_OPACITY_0, CMD_OPACITY_100, CMD_OPACITY_20, CMD_OPACITY_40, CMD_OPACITY_60,
+    CMD_OPACITY_75, CMD_OPACITY_90, CMD_OPACITY_DEC_10, CMD_OPACITY_INC_10, CMD_OPEN_CONFIG,
     CMD_OPEN_WIN_TASKBAR_SETTINGS, CMD_REFRESH_WEATHER, CMD_RELOAD_CONFIG, CMD_START_LOCK,
     CMD_START_OPEN, CMD_START_QUICK_SETTINGS, CMD_START_TASKMGR, CMD_START_WIN_SETTINGS,
     CMD_TASKBAR_COEXIST, CMD_TASKBAR_HIDE, CMD_TASKBAR_HIDE_ALL, CMD_TASKBAR_RECLAIM_AREA,
@@ -47,10 +49,11 @@ use crate::win32::weather::{
 };
 use crate::win32::windows::{
     activate_or_toggle_app, close_app_windows, empty_recycle_bin, enumerate_running_apps,
-    focus_specific_window, is_foreground_overlapping_dock, launch_app, lock_workstation,
-    open_bluetooth_settings, open_cast_connect, open_datetime_settings, open_network_settings,
-    open_notification_calendar, open_quick_settings, open_recycle_bin, open_sound_settings,
-    open_start_menu, open_task_manager, open_weather_app, open_wifi_flyout, open_wifi_settings,
+    focus_specific_window, heal_pinned_app_target, is_foreground_overlapping_dock, launch_app,
+    launch_app_entry, lock_workstation, open_bluetooth_settings, open_cast_connect,
+    open_datetime_settings, open_network_settings, open_notification_calendar,
+    open_quick_settings, open_recycle_bin, open_sound_settings, open_start_menu,
+    open_task_manager, open_weather_app, open_wifi_flyout, open_wifi_settings,
     open_windows_settings, open_windows_taskbar_settings, toggle_show_desktop, WinEventWatcher,
     WM_APP_REFRESH_WINDOWS,
 };
@@ -69,6 +72,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, GetDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
 };
+use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
@@ -235,8 +239,8 @@ fn is_windows_light_theme() -> bool {
     }
 }
 
-fn resolve_palette(mode: ThemeMode) -> ThemePalette {
-    match mode {
+fn resolve_palette(mode: ThemeMode, background_opacity: u8) -> ThemePalette {
+    let base = match mode {
         ThemeMode::Dark => ThemePalette::dark(),
         ThemeMode::Light => ThemePalette::light(),
         ThemeMode::Auto => {
@@ -246,7 +250,18 @@ fn resolve_palette(mode: ThemeMode) -> ThemePalette {
                 ThemePalette::dark()
             }
         }
+    };
+    base.with_opacity(background_opacity)
+}
+
+fn heal_all_pinned_apps(cfg: &mut DockConfig) -> bool {
+    let mut any_changed = false;
+    for p in &mut cfg.pinned_apps {
+        if heal_pinned_app_target(p) {
+            any_changed = true;
+        }
     }
+    any_changed
 }
 
 fn dock_reserved_height_px(cfg: &DockConfig, dpi_scale: f32) -> i32 {
@@ -279,6 +294,7 @@ struct DockApp {
     animator: DockAnimator,
     last_layout: Option<ComputedLayout>,
     last_frame: Instant,
+    last_click_action: Option<(String, Instant, bool)>,
     tracking_mouse: bool,
     anim_timer_active: bool,
     watchdog_active: bool,
@@ -294,14 +310,19 @@ struct DockApp {
 
 impl DockApp {
     fn new(
-        cfg: DockConfig,
+        mut cfg: DockConfig,
         monitor: MonitorInfo,
         monitors: Vec<MonitorInfo>,
         taskbar_created_msg: u32,
     ) -> Self {
+        let text = GdiPlusText::new();
+        if heal_all_pinned_apps(&mut cfg) {
+            let _ = save_config(&cfg);
+        }
+
         let (win_x, win_y, anchor_bottom, canvas_w, canvas_h) =
             Self::compute_window_bounds(&cfg, &monitor);
-        let palette = resolve_palette(cfg.theme);
+        let palette = resolve_palette(cfg.theme, cfg.background_opacity);
 
         let mut util_icons = UtilIconSet::default();
         util_icons.trash = load_recycle_bin_icon();
@@ -339,6 +360,7 @@ impl DockApp {
             animator: DockAnimator::new(),
             last_layout: None,
             last_frame: Instant::now(),
+            last_click_action: None,
             tracking_mouse: false,
             anim_timer_active: false,
             watchdog_active: false,
@@ -349,7 +371,7 @@ impl DockApp {
             taskbar_created_msg,
             tray: None,
             _watcher: None,
-            text: GdiPlusText::new(),
+            text,
         };
         app.reload_pinned_icons();
         app
@@ -387,15 +409,16 @@ impl DockApp {
         for p in &self.cfg.pinned_apps {
             let ckey = pinned_app_key(p);
             let raw_key = normalize_app_key(&p.path);
-            let icon = self.icon_cache.get_or_extract_path(
+            if let Some(icon) = self.icon_cache.get_or_extract_pinned(
                 &ckey,
                 &p.path,
                 p.icon_path.as_deref(),
-                &p.name,
-            );
-            self.pinned_icons.insert(ckey, icon.clone());
-            if !raw_key.is_empty() {
-                self.pinned_icons.entry(raw_key).or_insert(icon);
+                p.aumid.as_deref(),
+            ) {
+                self.pinned_icons.insert(ckey, icon.clone());
+                if !raw_key.is_empty() {
+                    self.pinned_icons.entry(raw_key).or_insert(icon);
+                }
             }
         }
     }
@@ -403,6 +426,22 @@ impl DockApp {
     fn refresh_items(&mut self) {
         let mut running = enumerate_running_apps(self.hwnd, &mut self.icon_cache);
         stabilize_running_groups(&mut running, &mut self.running_order, &mut self.window_orders);
+
+        // Backfill pinned_icons if a pinned app resolved its real icon while running
+        for g in &running {
+            if let Some(ref icon) = g.icon {
+                if self
+                    .cfg
+                    .pinned_apps
+                    .iter()
+                    .any(|p| pinned_app_key(p) == g.key)
+                {
+                    self.pinned_icons
+                        .entry(g.key.clone())
+                        .or_insert_with(|| icon.clone());
+                }
+            }
+        }
 
         if self.weather_icon_cache.0 != self.weather_snapshot.condition {
             self.weather_icon_cache = (
@@ -944,18 +983,42 @@ impl DockApp {
             return;
         };
 
+        let now = Instant::now();
+        let rapid_repeat = self.last_click_action.as_ref().and_then(|(prev_id, ts, was_launch)| {
+            if prev_id == &item.id {
+                Some((now.duration_since(*ts).as_millis(), *was_launch))
+            } else {
+                None
+            }
+        });
+
         match item.kind {
             DockItemKind::StartMenu => {
                 open_start_menu();
             }
             DockItemKind::App {
-                path, args, hwnds, ..
+                path,
+                args,
+                aumid,
+                hwnds,
+                ..
             } => {
                 if !hwnds.is_empty() {
-                    activate_or_toggle_app(&hwnds);
+                    if matches!(rapid_repeat, Some((ms, _)) if ms < 450) {
+                        // Second click of a double-click: keep window focused rather than minimizing it back
+                        focus_specific_window(hwnds[0]);
+                    } else {
+                        self.last_click_action = Some((item.id.clone(), now, false));
+                        activate_or_toggle_app(&hwnds);
+                    }
                 } else {
+                    if matches!(rapid_repeat, Some((ms, true)) if ms < 650) {
+                        // Ignore duplicate launch click within a double-click gesture
+                        return;
+                    }
+                    self.last_click_action = Some((item.id.clone(), now, true));
                     self.animator.trigger_bounce(&item.id);
-                    launch_app(&path, args.as_deref());
+                    launch_app_entry(&path, args.as_deref(), aumid.as_deref());
                     self.render_and_present();
                 }
             }
@@ -1017,6 +1080,7 @@ impl DockApp {
                 key,
                 path,
                 args,
+                aumid,
                 pinned,
                 hwnds,
                 window_titles,
@@ -1035,12 +1099,12 @@ impl DockApp {
                             activate_or_toggle_app(&hwnds);
                         } else {
                             self.animator.trigger_bounce(&item.id);
-                            launch_app(&path, args.as_deref());
+                            launch_app_entry(&path, args.as_deref(), aumid.as_deref());
                         }
                     }
                     CMD_ITEM_NEW_WINDOW => {
                         self.animator.trigger_bounce(&item.id);
-                        launch_app(&path, args.as_deref());
+                        launch_app_entry(&path, args.as_deref(), aumid.as_deref());
                     }
                     CMD_ITEM_TOGGLE_PIN => {
                         if pinned {
@@ -1048,12 +1112,15 @@ impl DockApp {
                                 .pinned_apps
                                 .retain(|p| pinned_app_key(p) != key);
                         } else {
-                            self.cfg.pinned_apps.push(PinnedApp {
+                            let mut entry = PinnedApp {
                                 name: item.title.clone(),
                                 path,
                                 args: None,
                                 icon_path: None,
-                            });
+                                aumid,
+                            };
+                            let _ = heal_pinned_app_target(&mut entry);
+                            self.cfg.pinned_apps.push(entry);
                         }
                         let _ = save_config(&self.cfg);
                         self.reload_pinned_icons();
@@ -1168,21 +1235,40 @@ impl DockApp {
                 }
                 CMD_THEME_AUTO => {
                     self.cfg.theme = ThemeMode::Auto;
-                    self.palette = resolve_palette(self.cfg.theme);
+                    self.palette = resolve_palette(self.cfg.theme, self.cfg.background_opacity);
                     cfg_changed = true;
                     need_refresh_items = true;
                 }
                 CMD_THEME_DARK => {
                     self.cfg.theme = ThemeMode::Dark;
-                    self.palette = resolve_palette(self.cfg.theme);
+                    self.palette = resolve_palette(self.cfg.theme, self.cfg.background_opacity);
                     cfg_changed = true;
                     need_refresh_items = true;
                 }
                 CMD_THEME_LIGHT => {
                     self.cfg.theme = ThemeMode::Light;
-                    self.palette = resolve_palette(self.cfg.theme);
+                    self.palette = resolve_palette(self.cfg.theme, self.cfg.background_opacity);
                     cfg_changed = true;
                     need_refresh_items = true;
+                }
+                CMD_OPACITY_0 | CMD_OPACITY_20 | CMD_OPACITY_40 | CMD_OPACITY_60
+                | CMD_OPACITY_75 | CMD_OPACITY_90 | CMD_OPACITY_100 | CMD_OPACITY_DEC_10
+                | CMD_OPACITY_INC_10 => {
+                    let next_op = match cmd {
+                        CMD_OPACITY_0 => 0,
+                        CMD_OPACITY_20 => 20,
+                        CMD_OPACITY_40 => 40,
+                        CMD_OPACITY_60 => 60,
+                        CMD_OPACITY_75 => 75,
+                        CMD_OPACITY_90 => 90,
+                        CMD_OPACITY_100 => 100,
+                        CMD_OPACITY_DEC_10 => self.cfg.background_opacity.saturating_sub(10),
+                        CMD_OPACITY_INC_10 => (self.cfg.background_opacity + 10).min(100),
+                        _ => self.cfg.background_opacity,
+                    };
+                    self.cfg.background_opacity = next_op;
+                    self.palette = resolve_palette(self.cfg.theme, self.cfg.background_opacity);
+                    cfg_changed = true;
                 }
                 CMD_TASKBAR_COEXIST => {
                     self.cfg.taskbar_mode = TaskbarMode::Coexist;
@@ -1285,7 +1371,10 @@ impl DockApp {
                 }
                 CMD_RELOAD_CONFIG => {
                     self.cfg = load_or_create_config();
-                    self.palette = resolve_palette(self.cfg.theme);
+                    if heal_all_pinned_apps(&mut self.cfg) {
+                        let _ = save_config(&self.cfg);
+                    }
+                    self.palette = resolve_palette(self.cfg.theme, self.cfg.background_opacity);
                     if !self.cfg.show_window_previews {
                         self.hide_preview_popup();
                     }
@@ -1336,12 +1425,14 @@ impl DockApp {
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "App".to_string());
-                let candidate = PinnedApp {
+                let mut candidate = PinnedApp {
                     name,
                     path: path_str,
                     args: None,
                     icon_path: None,
+                    aumid: None,
                 };
+                let _ = heal_pinned_app_target(&mut candidate);
                 let key = pinned_app_key(&candidate);
                 if key.is_empty()
                     || self
@@ -1597,7 +1688,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_SETTINGCHANGE => {
             let app = &mut *app_ptr;
-            let new_palette = resolve_palette(app.cfg.theme);
+            let new_palette = resolve_palette(app.cfg.theme, app.cfg.background_opacity);
             let theme_changed = new_palette.is_dark != app.palette.is_dark;
             app.palette = new_palette;
             if theme_changed {
@@ -1682,6 +1773,11 @@ pub fn stop_existing_instance(only_if_different_exe: bool) -> bool {
 pub fn run_dock_app(force_replace: bool) -> Result<(), String> {
     install_panic_restore_hook();
     enable_per_monitor_v2_dpi();
+    unsafe {
+        // Required on GUI thread for IShellItemImageFactory, ShellExecuteW on shell:AppsFolder\<AUMID>,
+        // and COM-backed MSI/Store .lnk shortcuts.
+        let _ = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+    }
 
     let mutex_name = to_wide("Local\\FloatDock_SingleInstance_v1");
     let mut mutex_handle = unsafe { OwnedHandle(CreateMutexW(null(), 0, mutex_name.as_ptr())) };
