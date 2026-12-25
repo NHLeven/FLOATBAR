@@ -4,7 +4,8 @@ use crate::renderer::{render_preview_popup_surface, ThemePalette};
 use crate::win32::dpi::MonitorInfo;
 use crate::win32::text::GdiPlusText;
 use crate::win32::windows::{
-    active_foreground_hwnd, close_single_window, focus_specific_window, WM_APP_REFRESH_WINDOWS,
+    active_foreground_hwnd, close_single_window, focus_specific_window, is_window_cloaked,
+    WM_APP_REFRESH_WINDOWS,
 };
 use crate::win32::{to_wide, OwnedHbitmap, OwnedHdc, OwnedScreenDc};
 use std::ffi::c_void;
@@ -199,6 +200,10 @@ impl PreviewState {
             if src_hwnd.is_null() || unsafe { IsWindow(src_hwnd) } == 0 {
                 continue;
             }
+            let is_min = unsafe { IsIconic(src_hwnd) } != 0;
+            if is_min && is_window_cloaked(src_hwnd) {
+                continue;
+            }
             let mut thumb_id: isize = 0;
             let hr = unsafe { DwmRegisterThumbnail(self.hwnd, src_hwnd, &mut thumb_id) };
             if hr < 0 || thumb_id == 0 {
@@ -207,6 +212,12 @@ impl PreviewState {
 
             let mut src_size = SIZE { cx: 0, cy: 0 };
             let _ = unsafe { DwmQueryThumbnailSourceSize(thumb_id, &mut src_size) };
+            if is_min && (src_size.cx <= 0 || src_size.cy <= 0 || (src_size.cx <= 180 && src_size.cy <= 48)) {
+                unsafe {
+                    let _ = DwmUnregisterThumbnail(thumb_id);
+                }
+                continue;
+            }
 
             let inset = (2.0 * self.dpi_scale).round();
             let inner_vp = RectF::new(

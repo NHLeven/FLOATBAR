@@ -1039,6 +1039,7 @@ pub struct RunningAppGroup {
     pub key: String,
     pub title: String,
     pub exe_path: String,
+    pub aumid: Option<String>,
     pub hwnds: Vec<isize>,
     pub window_titles: Vec<(isize, String)>,
     pub is_active: bool,
@@ -1052,6 +1053,7 @@ pub enum DockItemKind {
         key: String,
         path: String,
         args: Option<String>,
+        aumid: Option<String>,
         pinned: bool,
         hwnds: Vec<isize>,
         window_titles: Vec<(isize, String)>,
@@ -1116,6 +1118,13 @@ pub fn normalize_app_key(path_or_name: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
+    let lower_full = trimmed.to_ascii_lowercase();
+    if let Some(aumid_part) = lower_full.strip_prefix("shell:appsfolder\\") {
+        return aumid_part.trim().to_string();
+    }
+    if let Some(aumid_part) = lower_full.strip_prefix("shell:appsfolder/") {
+        return aumid_part.trim().to_string();
+    }
     let base = if trimmed.contains('\\') || trimmed.contains('/') {
         trimmed
             .rsplit(|c| c == '\\' || c == '/')
@@ -1134,16 +1143,71 @@ pub fn normalize_app_key(path_or_name: &str) -> String {
     }
 }
 
-/// Maps Windows launcher stubs, localized UWP titles, and common shortcut names
-/// to the same canonical app key as their actual running process so pinned icons
-/// match in-place instead of spawning duplicate running icons that shift the dock.
+fn canonicalize_aumid_key(lower_aumid: &str) -> String {
+    let (family, app_id) = lower_aumid
+        .split_once('!')
+        .unwrap_or((lower_aumid, ""));
+    let pkg_name = family.split('_').next().unwrap_or(family);
+
+    if pkg_name.starts_with("microsoft.gamingapp")
+        || pkg_name.starts_with("microsoft.xboxapp")
+        || app_id == "microsoft.xbox.app"
+    {
+        return "xbox".to_string();
+    }
+    if pkg_name.starts_with("spotifyab.spotifymusic") || app_id == "spotify" {
+        return "spotify".to_string();
+    }
+    if pkg_name.starts_with("microsoft.windowsterminal") {
+        return "windowsterminal".to_string();
+    }
+    if pkg_name.starts_with("windows.immersivecontrolpanel") {
+        return "ms-settings".to_string();
+    }
+    if pkg_name.starts_with("microsoft.windowsstore") {
+        return "winstore".to_string();
+    }
+    if pkg_name.starts_with("microsoft.windowscalculator") {
+        return "calculator".to_string();
+    }
+    if pkg_name.starts_with("microsoft.windows.photos") {
+        return "photos".to_string();
+    }
+    if !app_id.is_empty() && app_id != "app" && !app_id.starts_with("app.") {
+        let tail = app_id.rsplit('.').next().unwrap_or(app_id);
+        if !tail.is_empty() && tail != "app" {
+            return tail.to_string();
+        }
+    }
+    pkg_name
+        .rsplit('.')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(pkg_name)
+        .to_string()
+}
+
+/// Maps Windows launcher stubs, MSIX/Store AUMIDs, localized UWP titles, and common
+/// shortcut names to the same canonical app key as their actual running process.
 pub fn canonical_app_key(path_or_name: &str) -> String {
     let norm = normalize_app_key(path_or_name);
+    if norm.contains('!') {
+        return canonicalize_aumid_key(&norm);
+    }
     match norm.as_str() {
+        "xboxpcapp" | "xboxapp" | "xbox" | "xbox:" | "xbox app" | "uwp:xbox" => {
+            "xbox".to_string()
+        }
         "wt" | "windowsterminal" | "windows terminal" => "windowsterminal".to_string(),
         "ms-settings:" | "ms-settings" | "systemsettings" | "uwp:settings" | "uwp:cài đặt" => {
             "ms-settings".to_string()
         }
+        "winstore.app" | "microsoft store" | "uwp:microsoft store" => "winstore".to_string(),
+        "calculatorapp" | "calc" | "calculator" | "uwp:calculator" | "uwp:máy tính" => {
+            "calculator".to_string()
+        }
+        "photos" | "microsoft.photos" | "uwp:photos" => "photos".to_string(),
+        "spotify:" | "spotify music" | "spotify" => "spotify".to_string(),
         "microsoft edge" | "msedge" => "msedge".to_string(),
         "google chrome" | "chrome" => "chrome".to_string(),
         "visual studio code" | "vs code" | "vscode" | "code" => "code".to_string(),
@@ -1153,6 +1217,201 @@ pub fn canonical_app_key(path_or_name: &str) -> String {
         "windows powershell" | "powershell" => "powershell".to_string(),
         _ => norm,
     }
+}
+
+/// Returns true when `path` points inside the protected `Program Files\WindowsApps\<Package>`
+/// installation directory (which Windows forbids launching directly via `CreateProcess`/`ShellExecute`
+/// and instead requires `shell:AppsFolder\<AUMID>` or an AppExecutionAlias).
+pub fn is_program_files_windows_apps_path(path: &str) -> bool {
+    let norm = path.trim().trim_matches('"').replace('/', "\\").to_ascii_lowercase();
+    if !norm.contains("\\windowsapps\\") {
+        return false;
+    }
+    // `%LOCALAPPDATA%\Microsoft\WindowsApps\<alias>.exe` is an AppExecutionAlias (directly runnable),
+    // whereas `Program Files\WindowsApps\<PackageFullName>\...` is a restricted MSIX package folder.
+    !norm.contains("\\appdata\\local\\microsoft\\windowsapps\\")
+        && extract_windows_apps_package_full_name(path).is_some()
+}
+
+pub fn extract_windows_apps_package_full_name(path: &str) -> Option<String> {
+    let clean = path.trim().trim_matches('"').replace('/', "\\");
+    let lower = clean.to_ascii_lowercase();
+    let marker = "\\windowsapps\\";
+    let idx = lower.find(marker)?;
+    let after = &clean[idx + marker.len()..];
+    let pkg_folder = after.split('\\').next()?.trim();
+    // MSIX PackageFullName has 5 underscore-separated parts: Name_Version_Arch_ResourceId_PublisherId
+    if pkg_folder.matches('_').count() >= 4 {
+        Some(pkg_folder.to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let lower_tag = tag.to_ascii_lowercase();
+    let needle = format!("{}=", attr_name.to_ascii_lowercase());
+    let mut search_from = 0usize;
+    while let Some(rel) = lower_tag[search_from..].find(&needle) {
+        let pos = search_from + rel;
+        let prev_ok = pos == 0
+            || tag.as_bytes()[pos - 1].is_ascii_whitespace()
+            || tag.as_bytes()[pos - 1] == b'<';
+        let val_start = pos + needle.len();
+        if prev_ok && val_start < tag.len() {
+            let quote = tag.as_bytes()[val_start];
+            if quote == b'"' || quote == b'\'' {
+                let rest = &tag[val_start + 1..];
+                if let Some(end) = rest.find(quote as char) {
+                    let val = rest[..end].trim();
+                    if !val.is_empty() {
+                        return Some(val.to_string());
+                    }
+                }
+            }
+        }
+        search_from = val_start;
+    }
+    None
+}
+
+fn tag_matches_element(tag_lower: &str, elem: &str) -> bool {
+    if let Some(after) = tag_lower.strip_prefix('<') {
+        let local = after
+            .split_once(':')
+            .map(|(_, r)| r)
+            .unwrap_or(after);
+        if let Some(rem) = local.strip_prefix(elem) {
+            return rem.is_empty()
+                || rem.starts_with('>')
+                || rem.starts_with('/')
+                || rem.as_bytes()[0].is_ascii_whitespace();
+        }
+    }
+    false
+}
+
+/// Extracts `(Application Id, Preferred Logo relative path)` from an MSIX/AppX `AppxManifest.xml`
+/// or Gaming Services `MicrosoftGame.config` (supporting multi-line XML tags).
+pub fn parse_appx_manifest_app_id_and_logo(xml: &str) -> (Option<String>, Option<String>) {
+    let mut app_id: Option<String> = None;
+    let mut visual_logo: Option<String> = None;
+    let mut shell_visuals_logo: Option<String> = None;
+    let mut package_logo: Option<String> = None;
+
+    let mut rest = xml;
+    while let Some(lt) = rest.find('<') {
+        rest = &rest[lt..];
+        let Some(gt) = rest.find('>') else {
+            break;
+        };
+        let tag = &rest[..=gt];
+        let tag_lower = tag.to_ascii_lowercase();
+
+        if app_id.is_none() && tag_matches_element(&tag_lower, "application") {
+            app_id = extract_xml_attr(tag, "Id");
+        }
+        if visual_logo.is_none() && tag_matches_element(&tag_lower, "visualelements") {
+            visual_logo = extract_xml_attr(tag, "Square44x44Logo")
+                .or_else(|| extract_xml_attr(tag, "SmallLogo"))
+                .or_else(|| extract_xml_attr(tag, "Square150x150Logo"))
+                .or_else(|| extract_xml_attr(tag, "Logo"));
+        }
+        if shell_visuals_logo.is_none() && tag_matches_element(&tag_lower, "shellvisuals") {
+            shell_visuals_logo = extract_xml_attr(tag, "Square44x44Logo")
+                .or_else(|| extract_xml_attr(tag, "Square150x150Logo"))
+                .or_else(|| extract_xml_attr(tag, "StoreLogo"));
+        }
+        if package_logo.is_none() && tag_matches_element(&tag_lower, "logo") && !tag_lower.ends_with("/>") {
+            let after_tag = &rest[gt + 1..];
+            if let Some(close) = after_tag.find('<') {
+                let inner = after_tag[..close].trim();
+                if !inner.is_empty() {
+                    package_logo = Some(inner.to_string());
+                }
+            }
+        }
+        rest = &rest[gt + 1..];
+    }
+
+    (app_id, visual_logo.or(shell_visuals_logo).or(package_logo))
+}
+
+fn default_known_package_app_id(pkg_name: &str) -> &'static str {
+    if pkg_name.eq_ignore_ascii_case("Microsoft.GamingApp")
+        || pkg_name.eq_ignore_ascii_case("Microsoft.XboxApp")
+    {
+        "Microsoft.Xbox.App"
+    } else if pkg_name.eq_ignore_ascii_case("SpotifyAB.SpotifyMusic") {
+        "Spotify"
+    } else if pkg_name.eq_ignore_ascii_case("windows.immersivecontrolpanel") {
+        "microsoft.windows.immersivecontrolpanel"
+    } else {
+        "App"
+    }
+}
+
+/// Infers `<PackageFamilyName>!<AppId>` directly from an `AppxManifest.xml` for MSIXVC / XboxGames
+/// apps installed outside `C:\Program Files\WindowsApps` (e.g. `C:\XboxGames\Xbox App\Content\XboxPcApp.exe`).
+pub fn infer_aumid_from_manifest_xml(xml: &str) -> Option<String> {
+    let mut identity_name: Option<String> = None;
+    let mut publisher: Option<String> = None;
+
+    let mut rest = xml;
+    while let Some(lt) = rest.find('<') {
+        rest = &rest[lt..];
+        let Some(gt) = rest.find('>') else {
+            break;
+        };
+        let tag = &rest[..=gt];
+        let tag_lower = tag.to_ascii_lowercase();
+        if tag_matches_element(&tag_lower, "identity") {
+            identity_name = extract_xml_attr(tag, "Name");
+            publisher = extract_xml_attr(tag, "Publisher");
+            break;
+        }
+        rest = &rest[gt + 1..];
+    }
+
+    let name = identity_name?;
+    let pub_hash = if name.eq_ignore_ascii_case("SpotifyAB.SpotifyMusic") {
+        Some("zpdnekdrzrea0")
+    } else if let Some(pub_dn) = publisher.as_deref() {
+        let lower_pub = pub_dn.to_ascii_lowercase();
+        if lower_pub.starts_with("cn=microsoft corporation,") {
+            Some("8wekyb3d8bbwe")
+        } else if lower_pub.starts_with("cn=microsoft windows,") {
+            Some("cw5n1h2txyewy")
+        } else {
+            None
+        }
+    } else {
+        None
+    }?;
+
+    let app_id = parse_appx_manifest_app_id_and_logo(xml)
+        .0
+        .unwrap_or_else(|| default_known_package_app_id(&name).to_string());
+    Some(format!("{name}_{pub_hash}!{app_id}"))
+}
+
+/// Reconstructs `<PackageFamilyName>!<AppId>` (AUMID) from a `C:\Program Files\WindowsApps\<PackageFullName>\...`
+/// path (or embedded `AppxManifest.xml`) so Microsoft Store & Xbox apps can be launched and extract icons reliably.
+pub fn infer_aumid_from_windows_apps_path(path: &str, manifest_xml: Option<&str>) -> Option<String> {
+    if let Some(pkg_full) = extract_windows_apps_package_full_name(path) {
+        let mut parts = pkg_full.split('_');
+        let name = parts.next()?.trim();
+        let publisher_id = pkg_full.rsplit('_').next()?.trim();
+        if !name.is_empty() && !publisher_id.is_empty() {
+            let family = format!("{name}_{publisher_id}");
+            let manifest_app_id =
+                manifest_xml.and_then(|xml| parse_appx_manifest_app_id_and_logo(xml).0);
+            let app_id = manifest_app_id
+                .unwrap_or_else(|| default_known_package_app_id(name).to_string());
+            return Some(format!("{family}!{app_id}"));
+        }
+    }
+    manifest_xml.and_then(infer_aumid_from_manifest_xml)
 }
 
 /// Pure safe MS-SHLLINK (`.lnk`) LinkInfo parser that extracts the target executable path
@@ -1220,6 +1479,14 @@ pub fn parse_lnk_target_path(bytes: &[u8]) -> Option<String> {
 }
 
 pub fn pinned_app_key(p: &PinnedApp) -> String {
+    if let Some(aumid) = p.aumid.as_deref() {
+        if aumid.contains('!') {
+            let ak = canonical_app_key(aumid);
+            if !ak.is_empty() {
+                return ak;
+            }
+        }
+    }
     let trimmed = p.path.trim().trim_matches('"');
     if trimmed.to_ascii_lowercase().ends_with(".lnk") {
         if let Ok(bytes) = std::fs::read(trimmed) {
@@ -1263,6 +1530,9 @@ pub fn stabilize_running_groups(
             if g.is_active {
                 existing.is_active = true;
                 existing.title = g.title;
+            }
+            if existing.aumid.is_none() {
+                existing.aumid = g.aumid;
             }
             if existing.icon.is_none() {
                 existing.icon = g.icon;
@@ -1367,9 +1637,15 @@ pub fn merge_dock_items(
 ) -> Vec<DockItem> {
     let mut items = Vec::with_capacity(pinned.len() + running.len() + 11);
     let mut running_by_key: HashMap<String, &RunningAppGroup> = HashMap::new();
+    let mut running_by_aumid: HashMap<String, &RunningAppGroup> = HashMap::new();
     for group in running {
         let ckey = canonical_app_key(&group.key);
         running_by_key.entry(ckey).or_insert(group);
+        if let Some(aumid) = group.aumid.as_deref() {
+            running_by_aumid
+                .entry(aumid.to_ascii_lowercase())
+                .or_insert(group);
+        }
     }
 
     if opts.show_start {
@@ -1395,17 +1671,28 @@ pub fn merge_dock_items(
 
     for (idx, p) in pinned.iter().enumerate() {
         let key = pinned_app_key(p);
-        let run_match = running_by_key.get(&key).copied();
-        if run_match.is_some() {
+        let run_match = p
+            .aumid
+            .as_deref()
+            .and_then(|a| running_by_aumid.get(&a.to_ascii_lowercase()).copied())
+            .or_else(|| running_by_key.get(&key).copied());
+        if let Some(rm) = run_match {
+            matched_keys.insert(canonical_app_key(&rm.key));
             matched_keys.insert(key.clone());
         }
 
+        // Prefer live/real extracted icon over fallback procedural badge
         let icon = pinned_icons
             .get(&key)
             .cloned()
             .or_else(|| pinned_icons.get(&normalize_app_key(&p.path)).cloned())
             .or_else(|| run_match.and_then(|r| r.icon.clone()))
             .or_else(|| Some(Arc::new(IconImage::procedural_app_badge(&p.name, idx as u32, 64))));
+
+        let effective_aumid = p
+            .aumid
+            .clone()
+            .or_else(|| run_match.and_then(|r| r.aumid.clone()));
 
         items.push(DockItem {
             id: format!("pin:{key}:{idx}"),
@@ -1414,6 +1701,7 @@ pub fn merge_dock_items(
                 key,
                 path: p.path.clone(),
                 args: p.args.clone(),
+                aumid: effective_aumid,
                 pinned: true,
                 hwnds: run_match.map(|r| r.hwnds.clone()).unwrap_or_default(),
                 window_titles: run_match
@@ -1454,6 +1742,7 @@ pub fn merge_dock_items(
                 key: ckey,
                 path: group.exe_path.clone(),
                 args: None,
+                aumid: group.aumid.clone(),
                 pinned: false,
                 hwnds: group.hwnds.clone(),
                 window_titles: group.window_titles.clone(),
@@ -1606,6 +1895,46 @@ mod tests {
         assert_eq!(canonical_app_key("uwp:cài đặt"), "ms-settings");
         assert_eq!(canonical_app_key(r"C:\Users\Me\Desktop\Google Chrome.lnk"), "chrome");
         assert_eq!(canonical_app_key(r"C:\Users\Me\Desktop\Visual Studio Code.lnk"), "code");
+        assert_eq!(
+            canonical_app_key(r"shell:AppsFolder\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"),
+            "spotify"
+        );
+    }
+
+    #[test]
+    fn infers_spotify_and_store_aumid_from_restricted_windows_apps_paths_and_manifests() {
+        let spotify_path =
+            r"C:\Program Files\WindowsApps\SpotifyAB.SpotifyMusic_1.252.405.0_x64__zpdnekdrzrea0\Spotify.exe";
+        assert!(is_program_files_windows_apps_path(spotify_path));
+        assert!(!is_program_files_windows_apps_path(
+            r"C:\Users\Me\AppData\Local\Microsoft\WindowsApps\Spotify.exe"
+        ));
+        assert_eq!(
+            infer_aumid_from_windows_apps_path(spotify_path, None).as_deref(),
+            Some("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify")
+        );
+
+        let sample_manifest = r#"
+            <?xml version="1.0" encoding="utf-8"?>
+            <Package>
+              <Properties><Logo>Assets\StoreLogo.png</Logo></Properties>
+              <Applications>
+                <Application Id="CustomEntry" Executable="App.exe">
+                  <uap:VisualElements DisplayName="MyApp" Square44x44Logo="Assets\App44.png" />
+                </Application>
+              </Applications>
+            </Package>
+        "#;
+        let (app_id, logo) = parse_appx_manifest_app_id_and_logo(sample_manifest);
+        assert_eq!(app_id.as_deref(), Some("CustomEntry"));
+        assert_eq!(logo.as_deref(), Some(r"Assets\App44.png"));
+
+        let custom_pkg =
+            r"C:\Program Files\WindowsApps\Contoso.CoolApp_2.1.0.0_x64__8wekyb3d8bbwe\App.exe";
+        assert_eq!(
+            infer_aumid_from_windows_apps_path(custom_pkg, Some(sample_manifest)).as_deref(),
+            Some("Contoso.CoolApp_8wekyb3d8bbwe!CustomEntry")
+        );
     }
 
     #[test]
@@ -1616,12 +1945,14 @@ mod tests {
                 path: r"C:\Windows\explorer.exe".to_string(),
                 args: None,
                 icon_path: None,
+                aumid: None,
             },
             PinnedApp {
-                name: "Terminal".to_string(),
-                path: r"C:\Users\Me\AppData\Local\Microsoft\WindowsApps\wt.exe".to_string(),
+                name: "Spotify".to_string(),
+                path: r"shell:AppsFolder\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".to_string(),
                 args: None,
                 icon_path: None,
+                aumid: Some("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".to_string()),
             },
         ];
         let running = vec![
@@ -1629,6 +1960,7 @@ mod tests {
                 key: "explorer".to_string(),
                 title: "File Explorer".to_string(),
                 exe_path: r"C:\Windows\explorer.exe".to_string(),
+                aumid: None,
                 hwnds: vec![101, 102],
                 window_titles: vec![
                     (101, "Downloads".to_string()),
@@ -1638,11 +1970,12 @@ mod tests {
                 icon: None,
             },
             RunningAppGroup {
-                key: "windowsterminal".to_string(),
-                title: "Windows PowerShell".to_string(),
-                exe_path: r"C:\Program Files\WindowsApps\WindowsTerminal.exe".to_string(),
+                key: "spotify".to_string(),
+                title: "Spotify Free".to_string(),
+                exe_path: r"C:\Program Files\WindowsApps\SpotifyAB.SpotifyMusic_1.252.0.0_x64__zpdnekdrzrea0\Spotify.exe".to_string(),
+                aumid: Some("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".to_string()),
                 hwnds: vec![150],
-                window_titles: vec![(150, "Windows PowerShell".to_string())],
+                window_titles: vec![(150, "Spotify Free".to_string())],
                 is_active: false,
                 icon: None,
             },
@@ -1650,6 +1983,7 @@ mod tests {
                 key: "code".to_string(),
                 title: "VS Code".to_string(),
                 exe_path: r"C:\Apps\Code.exe".to_string(),
+                aumid: None,
                 hwnds: vec![201],
                 window_titles: vec![(201, "main.rs - FloatDock".to_string())],
                 is_active: false,
@@ -1678,14 +2012,13 @@ mod tests {
         };
         let merged = merge_dock_items(&pinned, &running, &HashMap::new(), &opts, &util_icons);
 
-        // Start, Sep, Explorer(2w), Terminal(1w matched from wt.exe -> windowsterminal!), Sep, Code, Sep, Wifi, BT, TaskbarToggle, Weather, Clock, Desktop, Trash = 14
         assert_eq!(merged.len(), 14);
         assert!(matches!(merged[0].kind, DockItemKind::StartMenu));
         assert!(merged[1].is_separator());
         assert!(merged[2].is_running());
         assert_eq!(merged[2].window_count(), 2);
         assert!(merged[2].is_active());
-        // Terminal matched in-place without spawning a duplicate icon!
+        // Spotify Store app matched its shell:AppsFolder AUMID pin in-place!
         assert!(merged[3].is_running());
         assert_eq!(merged[3].window_count(), 1);
         assert!(merged[4].is_separator());
@@ -1712,6 +2045,7 @@ mod tests {
                 key: "discord".to_string(),
                 title: "Discord".to_string(),
                 exe_path: "Discord.exe".to_string(),
+                aumid: None,
                 hwnds: vec![10, 11],
                 window_titles: vec![(10, "General".to_string()), (11, "Voice".to_string())],
                 is_active: true,
@@ -1721,6 +2055,7 @@ mod tests {
                 key: "spotify".to_string(),
                 title: "Spotify".to_string(),
                 exe_path: "Spotify.exe".to_string(),
+                aumid: None,
                 hwnds: vec![20],
                 window_titles: vec![(20, "Spotify".to_string())],
                 is_active: false,
@@ -1730,6 +2065,7 @@ mod tests {
                 key: "steam".to_string(),
                 title: "Steam".to_string(),
                 exe_path: "steam.exe".to_string(),
+                aumid: None,
                 hwnds: vec![30],
                 window_titles: vec![(30, "Steam".to_string())],
                 is_active: false,
@@ -1746,6 +2082,7 @@ mod tests {
                 key: "steam".to_string(),
                 title: "Steam".to_string(),
                 exe_path: "steam.exe".to_string(),
+                aumid: None,
                 hwnds: vec![30],
                 window_titles: vec![(30, "Steam".to_string())],
                 is_active: true,
@@ -1755,6 +2092,7 @@ mod tests {
                 key: "discord".to_string(),
                 title: "Discord".to_string(),
                 exe_path: "Discord.exe".to_string(),
+                aumid: None,
                 hwnds: vec![11, 10],
                 window_titles: vec![(11, "Voice".to_string()), (10, "General".to_string())],
                 is_active: false,
@@ -1764,6 +2102,7 @@ mod tests {
                 key: "spotify".to_string(),
                 title: "Spotify".to_string(),
                 exe_path: "Spotify.exe".to_string(),
+                aumid: None,
                 hwnds: vec![20],
                 window_titles: vec![(20, "Spotify".to_string())],
                 is_active: false,
@@ -1772,9 +2111,7 @@ mod tests {
         ];
         stabilize_running_groups(&mut scan2, &mut running_order, &mut window_orders);
         let keys2: Vec<&str> = scan2.iter().map(|g| g.key.as_str()).collect();
-        // Icon order MUST remain identical!
         assert_eq!(keys2, vec!["discord", "spotify", "steam"]);
-        // Window preview card order inside Discord MUST ALSO remain [10, 11]!
         assert_eq!(scan2[0].hwnds, vec![10, 11]);
         assert_eq!(scan2[0].window_titles[0].0, 10);
         assert_eq!(scan2[0].window_titles[1].0, 11);
@@ -1807,6 +2144,71 @@ mod tests {
                     "invalid premul pixel {r},{g},{b},{a}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn xbox_multiline_manifest_and_xboxgames_keys_unify_cleanly() {
+        let xbox_manifest = r#"
+            <?xml version="1.0" encoding="utf-8"?>
+            <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+                     xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10">
+              <Identity
+                Name="Microsoft.GamingApp"
+                Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
+                Version="2411.1001.6.0" />
+              <Applications>
+                <Application
+                  Id="Microsoft.Xbox.App"
+                  Executable="XboxPcApp.exe"
+                  EntryPoint="Windows.FullTrustApplication">
+                  <uap:VisualElements
+                    DisplayName="Xbox"
+                    Square150x150Logo="Assets\XboxMedTile.png"
+                    Square44x44Logo="Assets\XboxAppList.png" />
+                </Application>
+              </Applications>
+            </Package>
+        "#;
+
+        let (app_id, logo) = parse_appx_manifest_app_id_and_logo(xbox_manifest);
+        assert_eq!(app_id.as_deref(), Some("Microsoft.Xbox.App"));
+        assert_eq!(logo.as_deref(), Some("Assets\\XboxAppList.png"));
+
+        // Infer AUMID from C:\XboxGames\Xbox App\Content\XboxPcApp.exe + AppxManifest.xml
+        let xboxgames_exe = r"C:\XboxGames\Xbox App\Content\XboxPcApp.exe";
+        let inferred_xboxgames =
+            infer_aumid_from_windows_apps_path(xboxgames_exe, Some(xbox_manifest));
+        assert_eq!(
+            inferred_xboxgames.as_deref(),
+            Some("Microsoft.GamingApp_8wekyb3d8bbwe!Microsoft.Xbox.App")
+        );
+
+        // Infer AUMID from WindowsApps path even when AppxManifest.xml is unreadable (None)
+        let winapps_xbox = r"C:\Program Files\WindowsApps\Microsoft.GamingApp_2411.1001.6.0_x64__8wekyb3d8bbwe\XboxPcApp.exe";
+        let inferred_no_xml = infer_aumid_from_windows_apps_path(winapps_xbox, None);
+        assert_eq!(
+            inferred_no_xml.as_deref(),
+            Some("Microsoft.GamingApp_8wekyb3d8bbwe!Microsoft.Xbox.App")
+        );
+
+        // MicrosoftGame.config ShellVisuals fallback
+        let game_cfg = r#"<Game configVersion="1"><ShellVisuals DefaultDisplayName="Xbox" Square44x44Logo="Assets\SmallLogo.png"/></Game>"#;
+        assert_eq!(
+            parse_appx_manifest_app_id_and_logo(game_cfg).1.as_deref(),
+            Some("Assets\\SmallLogo.png")
+        );
+
+        // Canonical keys unify across all Xbox representations
+        for repr in [
+            xboxgames_exe,
+            winapps_xbox,
+            r"shell:AppsFolder\Microsoft.GamingApp_8wekyb3d8bbwe!Microsoft.Xbox.App",
+            "Microsoft.GamingApp_8wekyb3d8bbwe!Microsoft.Xbox.App",
+            "Xbox.lnk",
+            "uwp:xbox",
+        ] {
+            assert_eq!(canonical_app_key(repr), "xbox", "failed for {repr}");
         }
     }
 }

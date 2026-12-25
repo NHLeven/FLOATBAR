@@ -780,6 +780,7 @@ mod tests {
                     key: format!("app{i}"),
                     path: format!("app{i}.exe"),
                     args: None,
+                    aumid: None,
                     pinned: true,
                     hwnds: if i == 0 { vec![1] } else { vec![] },
                     window_titles: if i == 0 {
