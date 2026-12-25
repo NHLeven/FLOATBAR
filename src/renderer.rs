@@ -4,7 +4,6 @@ use crate::model::{blend_over_premul, premul_bgra, IconImage};
 #[derive(Clone, Copy, Debug)]
 pub struct ThemePalette {
     pub is_dark: bool,
-    pub background_opacity: u8,
     pub pill_top_rgba: (u8, u8, u8, u8),
     pub pill_bot_rgba: (u8, u8, u8, u8),
     pub pill_inner_rim_rgba: (u8, u8, u8, u8),
@@ -22,7 +21,6 @@ impl ThemePalette {
     pub fn dark() -> Self {
         Self {
             is_dark: true,
-            background_opacity: 75,
             pill_top_rgba: (34, 38, 48, 176),
             pill_bot_rgba: (20, 22, 28, 192),
             pill_inner_rim_rgba: (255, 255, 255, 62),
@@ -40,7 +38,6 @@ impl ThemePalette {
     pub fn light() -> Self {
         Self {
             is_dark: false,
-            background_opacity: 75,
             pill_top_rgba: (248, 250, 254, 192),
             pill_bot_rgba: (226, 232, 242, 206),
             pill_inner_rim_rgba: (255, 255, 255, 165),
@@ -53,43 +50,6 @@ impl ThemePalette {
             tooltip_border_rgba: (24, 32, 48, 38),
             tooltip_text_argb: 0xFF18_1C24,
         }
-    }
-
-    pub fn with_opacity(mut self, opacity_pct: u8) -> Self {
-        let pct = opacity_pct.min(100);
-        self.background_opacity = pct;
-        if pct == 0 {
-            self.pill_top_rgba.3 = 0;
-            self.pill_bot_rgba.3 = 0;
-            self.pill_inner_rim_rgba.3 = 0;
-            self.pill_outer_border_rgba.3 = 0;
-            self.pill_shadow_alpha = 0.0;
-            return self;
-        }
-        if pct == 75 {
-            return self;
-        }
-
-        let t = pct as f32 / 100.0;
-        let (top_a, bot_a) = if pct == 100 {
-            (255u8, 255u8)
-        } else {
-            let bot = (t * 255.0).round().clamp(3.0, 254.0) as u8;
-            let top = ((t * 0.93) * 255.0).round().clamp(2.0, bot as f32) as u8;
-            (top, bot)
-        };
-        self.pill_top_rgba.3 = top_a;
-        self.pill_bot_rgba.3 = bot_a;
-
-        let accent_scale = (pct as f32 / 75.0).clamp(0.18, 1.25);
-        self.pill_inner_rim_rgba.3 = (self.pill_inner_rim_rgba.3 as f32 * accent_scale)
-            .round()
-            .clamp(6.0, 255.0) as u8;
-        self.pill_outer_border_rgba.3 = (self.pill_outer_border_rgba.3 as f32 * accent_scale)
-            .round()
-            .clamp(6.0, 255.0) as u8;
-        self.pill_shadow_alpha = (self.pill_shadow_alpha * accent_scale).clamp(0.03, 0.62);
-        self
     }
 }
 
@@ -159,34 +119,11 @@ pub fn render_dock_frame(
         return;
     }
 
-    if palette.background_opacity == 0 {
-        // 100% visually transparent dock background: write alpha=1 (0.39%) inside pill_rect
-        // so Win32 ULW_ALPHA preserves seamless mouse hover & right-click hit-testing across
-        // gaps between icons while remaining invisible to the eye and click-through outside.
-        draw_invisible_pill_hit_layer(pixels, width, height, layout.pill_rect, layout.corner_radius);
-    } else {
-        // 1. Pill analytical drop shadow
-        draw_pill_shadow(
-            pixels,
-            width,
-            height,
-            layout.pill_rect,
-            layout.corner_radius,
-            palette.pill_shadow_alpha,
-            dpi,
-        );
+    // 1. Pill analytical drop shadow
+    draw_pill_shadow(pixels, width, height, layout.pill_rect, layout.corner_radius, palette.pill_shadow_alpha, dpi);
 
-        // 2. Frosted glass pill body
-        draw_glass_pill(
-            pixels,
-            width,
-            height,
-            layout.pill_rect,
-            layout.corner_radius,
-            palette,
-            dpi,
-        );
-    }
+    // 2. Frosted glass pill body
+    draw_glass_pill(pixels, width, height, layout.pill_rect, layout.corner_radius, palette, dpi);
 
     // 3. Separators & Icons
     for ci in &layout.items {
@@ -221,30 +158,6 @@ pub fn render_dock_frame(
     if let Some(tip) = &layout.tooltip {
         if tip.alpha > 0.01 {
             draw_tooltip_bubble(pixels, width, height, tip, palette, dpi);
-        }
-    }
-}
-
-fn draw_invisible_pill_hit_layer(
-    pixels: &mut [u32],
-    width: u32,
-    height: u32,
-    pill: RectF,
-    radius: f32,
-) {
-    let x0 = pill.x.floor().max(0.0) as u32;
-    let y0 = pill.y.floor().max(0.0) as u32;
-    let x1 = pill.right().ceil().min(width as f32) as u32;
-    let y1 = pill.bottom().ceil().min(height as f32) as u32;
-
-    for y in y0..y1 {
-        let fy = y as f32 + 0.5;
-        let row = (y * width) as usize;
-        for x in x0..x1 {
-            let fx = x as f32 + 0.5;
-            if sd_rounded_box(fx, fy, pill, radius) <= 0.5 {
-                pixels[row + x as usize] = 0x0100_0000;
-            }
         }
     }
 }
@@ -1006,7 +919,6 @@ mod tests {
                     key: format!("app{i}"),
                     path: format!("app{i}.exe"),
                     args: None,
-                    aumid: None,
                     pinned: true,
                     hwnds: if i == 1 { vec![42, 43] } else { vec![] },
                     window_titles: vec![],
@@ -1047,59 +959,6 @@ mod tests {
             let cy = (layout.pill_rect.center_y() as u32).min(h - 1);
             assert!(((buf[(cy * w + cx) as usize] >> 24) & 0xFF) > 100);
         }
-    }
-
-    #[test]
-    fn background_opacity_supports_full_transparent_hit_layer_and_monotonic_alpha() {
-        let items: Vec<DockItem> = (0..2)
-            .map(|i| DockItem {
-                id: format!("app:{i}"),
-                title: format!("App {i}"),
-                kind: DockItemKind::App {
-                    key: format!("app{i}"),
-                    path: format!("app{i}.exe"),
-                    args: None,
-                    aumid: None,
-                    pinned: true,
-                    hwnds: vec![],
-                    window_titles: vec![],
-                    is_active: false,
-                },
-                icon: Some(Arc::new(IconImage::procedural_app_badge("App", i, 64))),
-                width_ratio: 1.0,
-            })
-            .collect();
-
-        let mut cfg = DockConfig::default();
-        cfg.icon_spacing = 24.0;
-        let mut anim = DockAnimator::new();
-        let layout = anim.step(0.016, &items, &cfg, 1.0, 600.0, 160.0);
-
-        let w = 600u32;
-        let h = 160u32;
-        let mut buf = vec![0u32; (w * h) as usize];
-
-        // Sample a gap pixel squarely inside pill_rect between item 0 and item 1
-        let gap_x = ((layout.items[0].rect.right() + layout.items[1].rect.x) * 0.5).round() as u32;
-        let gap_y = (layout.pill_rect.y + 4.0).round() as u32;
-        let gap_idx = (gap_y * w + gap_x) as usize;
-
-        // 0% opacity: invisible hit-test alpha=1 inside pill gap, 0 outside pill
-        let p0 = ThemePalette::dark().with_opacity(0);
-        render_dock_frame(&mut buf, w, h, &layout, &items, &p0, 1.0);
-        assert_eq!(buf[0], 0);
-        assert_eq!(buf[gap_idx], 0x0100_0000);
-
-        // Monotonically increasing alpha across 20% -> 60% -> 100%
-        let mut prev_a = 1u8;
-        for pct in [20u8, 60, 100] {
-            let pal = ThemePalette::dark().with_opacity(pct);
-            render_dock_frame(&mut buf, w, h, &layout, &items, &pal, 1.0);
-            let (_, _, _, a) = unpack_bgra(buf[gap_idx]);
-            assert!(a > prev_a, "expected alpha at {pct}% ({a}) > {prev_a}");
-            prev_a = a;
-        }
-        assert_eq!(prev_a, 255);
     }
 
     #[test]

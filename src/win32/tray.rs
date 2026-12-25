@@ -55,16 +55,6 @@ pub const CMD_TOGGLE_RECYCLE_BIN: u32 = 1049;
 pub const CMD_TOGGLE_DESKTOP_BTN: u32 = 1050;
 pub const CMD_TOGGLE_WINDOW_PREVIEWS: u32 = 1051;
 
-pub const CMD_OPACITY_0: u32 = 1060;
-pub const CMD_OPACITY_20: u32 = 1061;
-pub const CMD_OPACITY_40: u32 = 1062;
-pub const CMD_OPACITY_60: u32 = 1063;
-pub const CMD_OPACITY_75: u32 = 1064;
-pub const CMD_OPACITY_90: u32 = 1065;
-pub const CMD_OPACITY_100: u32 = 1066;
-pub const CMD_OPACITY_DEC_10: u32 = 1067;
-pub const CMD_OPACITY_INC_10: u32 = 1068;
-
 pub const CMD_MONITOR_AUTO: u32 = 1100;
 pub const CMD_MONITOR_BASE: u32 = 1101;
 
@@ -299,69 +289,6 @@ pub fn show_main_dock_menu(
             );
             let title = to_wide("Giao diện");
             AppendMenuW(menu.0, MF_POPUP, th_menu as usize, title.as_ptr());
-        }
-
-        // Background Transparency / Opacity submenu (0% ..= 100%)
-        let op_menu = CreatePopupMenu();
-        if !op_menu.is_null() {
-            let cur_op = cfg.background_opacity.min(100);
-            append_item(
-                op_menu,
-                CMD_OPACITY_0,
-                "Trong suốt hoàn toàn — Chỉ Icon (0% nền)",
-                cur_op == 0,
-            );
-            append_item(
-                op_menu,
-                CMD_OPACITY_20,
-                "Kính siêu trong (20% nền)",
-                cur_op == 20,
-            );
-            append_item(
-                op_menu,
-                CMD_OPACITY_40,
-                "Kính trong nhẹ (40% nền)",
-                cur_op == 40,
-            );
-            append_item(
-                op_menu,
-                CMD_OPACITY_60,
-                "Kính mờ vừa (60% nền)",
-                cur_op == 60,
-            );
-            append_item(
-                op_menu,
-                CMD_OPACITY_75,
-                "Kính mờ chuẩn macOS (75% - Mặc định)",
-                cur_op == 75,
-            );
-            append_item(
-                op_menu,
-                CMD_OPACITY_90,
-                "Đậm rõ nét (90% nền)",
-                cur_op == 90,
-            );
-            append_item(
-                op_menu,
-                CMD_OPACITY_100,
-                "Đặc hoàn toàn (100% nền)",
-                cur_op == 100,
-            );
-            AppendMenuW(op_menu, MF_SEPARATOR, 0, null());
-            append_item(
-                op_menu,
-                CMD_OPACITY_DEC_10,
-                "Trong suốt hơn (-10% độ đậm nền)",
-                false,
-            );
-            append_item(
-                op_menu,
-                CMD_OPACITY_INC_10,
-                "Đậm nền hơn (+10% độ đậm nền)",
-                false,
-            );
-            let title = to_wide(&format!("Độ trong suốt nền Dock ({cur_op}%)"));
-            AppendMenuW(menu.0, MF_POPUP, op_menu as usize, title.as_ptr());
         }
 
         // Windows Taskbar replacement submenu

@@ -38,13 +38,8 @@ pub struct PinnedApp {
     pub args: Option<String>,
     #[serde(default)]
     pub icon_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub aumid: Option<String>,
 }
 
-fn default_background_opacity() -> u8 {
-    75
-}
 fn default_icon_size() -> f32 {
     46.0
 }
@@ -80,8 +75,6 @@ fn default_preview_hover_delay_ms() -> u32 {
 pub struct DockConfig {
     #[serde(default)]
     pub theme: ThemeMode,
-    #[serde(default = "default_background_opacity")]
-    pub background_opacity: u8,
     #[serde(default)]
     pub auto_hide: AutoHideMode,
     #[serde(default)]
@@ -142,7 +135,6 @@ impl Default for DockConfig {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Auto,
-            background_opacity: default_background_opacity(),
             auto_hide: AutoHideMode::Smart,
             taskbar_mode: TaskbarMode::Coexist,
             monitor_index: None,
@@ -176,7 +168,6 @@ impl Default for DockConfig {
 
 impl DockConfig {
     pub fn clamp_values(&mut self) {
-        self.background_opacity = self.background_opacity.min(100);
         self.icon_size = self.icon_size.clamp(32.0, 72.0);
         self.magnification = self.magnification.clamp(1.0, 2.0);
         self.magnification_radius = self.magnification_radius.clamp(60.0, 320.0);
@@ -313,7 +304,6 @@ pub fn discover_default_pinned_apps() -> Vec<PinnedApp> {
                 path: explorer,
                 args: None,
                 icon_path: None,
-                aumid: None,
             });
         }
 
@@ -351,7 +341,6 @@ pub fn discover_default_pinned_apps() -> Vec<PinnedApp> {
                     path,
                     args: None,
                     icon_path: None,
-                    aumid: None,
                 });
                 break;
             }
@@ -370,7 +359,6 @@ pub fn discover_default_pinned_apps() -> Vec<PinnedApp> {
                 path: wt_path,
                 args: None,
                 icon_path: None,
-                aumid: Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".to_string()),
             });
         } else if Path::new(&ps_path).exists() {
             apps.push(PinnedApp {
@@ -378,7 +366,6 @@ pub fn discover_default_pinned_apps() -> Vec<PinnedApp> {
                 path: ps_path,
                 args: None,
                 icon_path: None,
-                aumid: None,
             });
         }
 
@@ -398,7 +385,6 @@ pub fn discover_default_pinned_apps() -> Vec<PinnedApp> {
                     path,
                     args: None,
                     icon_path: None,
-                    aumid: None,
                 });
                 break;
             }
@@ -412,11 +398,10 @@ pub fn discover_default_pinned_apps() -> Vec<PinnedApp> {
                 path: notepad,
                 args: None,
                 icon_path: None,
-                aumid: None,
             });
         }
 
-        // Windows Settings URI (with official UWP AUMID so Shell extracts the real Win11 Settings icon)
+        // Windows Settings URI
         let shell32 = format!("{sys_root}\\System32\\control.exe");
         apps.push(PinnedApp {
             name: "Settings".to_string(),
@@ -427,10 +412,6 @@ pub fn discover_default_pinned_apps() -> Vec<PinnedApp> {
             } else {
                 None
             },
-            aumid: Some(
-                "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"
-                    .to_string(),
-            ),
         });
 
         apps
@@ -443,7 +424,6 @@ pub fn discover_default_pinned_apps() -> Vec<PinnedApp> {
                 path: "C:\\Windows\\explorer.exe".to_string(),
                 args: None,
                 icon_path: None,
-                aumid: None,
             },
             PinnedApp {
                 name: "Browser".to_string(),
@@ -451,38 +431,30 @@ pub fn discover_default_pinned_apps() -> Vec<PinnedApp> {
                     .to_string(),
                 args: None,
                 icon_path: None,
-                aumid: None,
             },
             PinnedApp {
                 name: "Terminal".to_string(),
                 path: "wt.exe".to_string(),
                 args: None,
                 icon_path: None,
-                aumid: Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".to_string()),
             },
             PinnedApp {
                 name: "VS Code".to_string(),
                 path: "Code.exe".to_string(),
                 args: None,
                 icon_path: None,
-                aumid: None,
             },
             PinnedApp {
                 name: "Notes".to_string(),
                 path: "notepad.exe".to_string(),
                 args: None,
                 icon_path: None,
-                aumid: None,
             },
             PinnedApp {
                 name: "Settings".to_string(),
                 path: "ms-settings:".to_string(),
                 args: None,
                 icon_path: None,
-                aumid: Some(
-                    "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"
-                        .to_string(),
-                ),
             },
         ]
     }
@@ -502,7 +474,6 @@ mod tests {
         cfg.clamp_values();
 
         assert_eq!(cfg.theme, ThemeMode::Dark);
-        assert_eq!(cfg.background_opacity, 75);
         assert_eq!(cfg.auto_hide, AutoHideMode::Smart);
         assert_eq!(cfg.taskbar_mode, TaskbarMode::Coexist);
         assert_eq!(cfg.icon_size, 52.0);
@@ -529,7 +500,6 @@ mod tests {
     #[test]
     fn clamp_values_keeps_safe_bounds() {
         let mut cfg = DockConfig {
-            background_opacity: 250,
             icon_size: 4.0,
             magnification: 9.0,
             magnification_radius: 10.0,
@@ -542,7 +512,6 @@ mod tests {
         };
         cfg.clamp_values();
 
-        assert_eq!(cfg.background_opacity, 100);
         assert_eq!(cfg.icon_size, 32.0);
         assert_eq!(cfg.magnification, 2.0);
         assert_eq!(cfg.magnification_radius, 60.0);

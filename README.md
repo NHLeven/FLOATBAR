@@ -1,25 +1,32 @@
-# FloatDock v0.3.1 — Thanh Taskbar Bồng Bềnh Chuẩn macOS Cho Windows
+# FloatDock v0.3.0 — Thanh Taskbar Bồng Bềnh Chuẩn macOS Cho Windows
 
-**FloatDock** là ứng dụng desktop nhẹ viết hoàn toàn bằng **Rust + Win32 Native API**, tái tạo thanh Dock kính mờ nổi chuẩn macOS trên Windows 10/11 với tiêu chí: **khởi chạy nền từ lúc mở máy, RAM siêu thấp (~4–9 MB), 0% CPU khi nghỉ, hiển thị gọn trên 1 màn hình khi dùng đa màn hình, tùy chỉnh độ trong suốt nền 0%–100%, đầy đủ Start / Wi-Fi / Bluetooth / Thời tiết / Đồng hồ, xem trước cửa sổ trực tiếp khi giữ chuột và hỗ trợ thay thế hoàn toàn Taskbar gốc của Windows**.
+**FloatDock** là ứng dụng desktop nhẹ viết hoàn toàn bằng **Rust + Win32 Native API**, tái tạo thanh Dock kính mờ nổi chuẩn macOS trên Windows 10/11 với tiêu chí: **khởi chạy nền từ lúc mở máy, RAM siêu thấp (~4–9 MB), 0% CPU khi nghỉ, hiển thị gọn trên 1 màn hình khi dùng đa màn hình, đầy đủ Start / Wi-Fi / Bluetooth / Thời tiết / Đồng hồ, xem trước cửa sổ trực tiếp khi giữ chuột và hỗ trợ thay thế hoàn toàn Taskbar gốc của Windows**.
 
 ![FloatDock Dark Theme Preview](preview_dark.png)
 ![FloatDock Light Theme Preview](preview_light.png)
 
 ---
 
-## 1. Tính năng nổi bật (v0.3.1)
+## 1. Tính năng nổi bật (v0.3.0)
 
-1. **Nền Dock trong suốt tùy chỉnh được độ trong 0%–100% (Mới ở v0.3.1)**:
-   - Chuột phải lên Dock hoặc khay hệ thống → **`Độ trong suốt nền Dock (...)`** để chọn nhanh từ **`0%` (Trong suốt hoàn toàn — chỉ nổi Icon trên màn hình)**, `20%`, `40%`, `60%`, `75%` (chuẩn kính mờ macOS), `90%`, `100%` (đặc hoàn toàn), hoặc tăng/giảm từng bước `±10%` (và tùy chỉnh số bất kỳ `0..=100` qua `background_opacity` trong `config.json`).
-   - Ở mức `0%` nền trong suốt tuyệt đối, FloatDock vẫn duy trì lớp hit-test vô hình (`alpha = 1/255`) bên trong vùng Dock giúp hiệu ứng phóng đại icon khi lướt chuột và menu chuột phải không bị đứt quãng ở khe hở giữa các icon.
-2. **Sửa triệt để lỗi mất icon & ghim mở ứng dụng Microsoft Store / Spotify / Squirrel (Mới ở v0.3.1)**:
-   - **Khởi chạy chuẩn Store/MSIX, Spotify & Squirrel**: Tự phát hiện `AUMID` (`GetApplicationUserModelId` + `AppxManifest.xml`) và tự nâng cấp đường dẫn bị khóa `C:\Program Files\WindowsApps\...` sang `shell:AppsFolder\<AUMID>`, bổ sung thư mục làm việc (`lpDirectory`), tự dò bản cập nhật `app-*` của Squirrel (Discord/Slack) và chống nảy thu nhỏ khi double-click.
-   - **Trích xuất icon đa tầng 6 lớp không nhiễm bẩn cache**: Kết hợp `IShellItemImageFactory` (`shell:AppsFolder\<AUMID>`, `.lnk`, `AppExecutionAlias`), giải mã PNG unplated từ `AppxManifest.xml` qua GDI+, `PrivateExtractIconsW`, `WM_GETICON` (kể cả cửa sổ con UWP) và `DrawIconEx` (`DI_NORMAL` + `DI_MASK`) cho mọi loại icon cổ điển.
-3. **Xem trước trực tiếp cửa sổ/tab khi giữ chuột lâu & Cố định vị trí icon**:
-   - Giữ chuột trên bất kỳ biểu tượng ứng dụng đang mở nào (~`420ms`) sẽ hiện popup thẻ kính **DWM GPU Live Thumbnails** xem trước trực tiếp các cửa sổ và hỗ trợ đóng nhanh từng cửa sổ bằng nút `×`.
-   - Đồng bộ khóa chuẩn `canonical_app_key` + `AUMID` giữ cố định tuyệt đối vị trí icon trên Dock và thứ tự thẻ xem trước khi chuyển đổi tab/cửa sổ.
-4. **Thay thế Taskbar gốc tràn 100% full màn hình + Tác vụ nhanh Start / Wi-Fi / Bluetooth / Thời tiết / Đồng hồ / Thùng rác**:
-   - Thu hồi toàn bộ `WorkArea` trên mọi màn hình khi ẩn Taskbar gốc để cửa sổ full màn hình không còn dải trống bên dưới; khóa chặt Dock trên **1 màn hình duy nhất** khi dùng đa màn hình; cài cố định vào `%LOCALAPPDATA%\FloatDock\floatdock.exe` bằng `--install`.
+1. **Xem trước trực tiếp cửa sổ/tab khi giữ chuột lâu (Live Window Previews — Mới ở v0.3.0)**:
+   - Giữ chuột trên bất kỳ biểu tượng ứng dụng đang mở nào (~`420ms`, tùy chỉnh qua `preview_hover_delay_ms`) sẽ hiện popup thẻ kính **xem trước trực tiếp theo thời gian thực (DWM GPU Live Thumbnails)** của tất cả cửa sổ đang mở thuộc ứng dụng đó.
+   - Rê chuột lên thẻ xem trước để chọn mở nhanh đúng cửa sổ cần tìm, hoặc bấm nút `×` (hay chuột giữa) ngay góc thẻ để đóng riêng từng cửa sổ mà không cần mở lên.
+   - Bật/tắt nhanh trong menu **`Tiện ích & Tác vụ nhanh → Xem trước cửa sổ khi giữ chuột`**.
+2. **Giữ cố định tuyệt đối vị trí các icon khi mở hoặc chuyển cửa sổ (Mới ở v0.3.0)**:
+   - Đồng bộ khóa ứng dụng chuẩn (`canonical_app_key` + đọc đích shortcut `.lnk`): mở ứng dụng đã ghim (kể cả `wt.exe` ↔ `WindowsTerminal.exe`, `Settings`, `.lnk`) luôn khớp ngay tại vị trí đã ghim, không sinh icon trùng làm xê dịch thanh Dock.
+   - Duy trì thứ tự phiên cố định (`stabilize_running_groups`) cho cả các ứng dụng chưa ghim và thứ tự thẻ xem trước cửa sổ, bất chấp thay đổi Z-order của Windows khi chuyển tab/cửa sổ.
+3. **Thay thế Taskbar gốc tràn 100% full màn hình, không còn khoảng trống bên dưới (Fix triệt để ở v0.3.0)**:
+   - Thu hồi toàn bộ vùng `WorkArea` (`SPI_SETWORKAREA`) trên **tất cả các màn hình** (chính và phụ) kết hợp đồng bộ trạng thái AppBar (`ABM_SETSTATE`) và tự căn lại các cửa sổ đang phóng to (`IsZoomed`), đảm bảo mở cửa sổ full màn hình tràn sát đáy màn hình 100%, không bao giờ bị hở dải trống Taskbar bên dưới.
+   - Có sẵn **Nút bật/tắt nhanh Taskbar Windows** ngay trên thanh Dock và tự khôi phục nguyên trạng Taskbar + WorkArea trên mọi màn hình khi tắt chế độ, thoát app hoặc chạy `--restore-taskbar`.
+4. **Tác vụ nhanh: Windows Start, Mạng Wi-Fi, Bluetooth & Tùy chỉnh bật/tắt Thùng rác (Mới ở v0.3.0)**:
+   - **Mạng Wi-Fi nhanh**: Nhấn trái mở trực tiếp bảng chọn & kết nối mạng Wi-Fi gốc của Windows (`ms-availablenetworks:`); nhấn phải để mở `Cài đặt Wi-Fi`, `Quick Settings (Win+A)`, `Mạng & Internet` hoặc ẩn nút khỏi Dock.
+   - **Thùng rác (Recycle Bin)**: Hỗ trợ bật/tắt hiển thị trong **`Tiện ích & Tác vụ nhanh → Thùng rác (Recycle Bin)`**; chuột phải vào Thùng rác có thêm **`Dọn sạch Thùng rác...`** và **`Ẩn Thùng rác khỏi Dock`**.
+   - **Windows Start & Bluetooth nhanh**: Đầy đủ menu chuột trái/chuột phải tiện lợi.
+5. **Khóa chặt hiển thị trên 1 màn hình duy nhất + Widget Thời tiết & Đồng hồ + Cài đặt cố định `--install`**:
+   - Khóa hiển thị thanh Dock và popup xem trước gọn trong 1 màn hình đã chọn khi dùng 2+ màn hình.
+   - Widget Thời tiết (`winhttp.dll`) và Đồng hồ/Ngày tiếng Việt (`0.00% CPU` khi nghỉ).
+   - Tự đồng bộ đường dẫn Startup Registry và hỗ trợ `floatdock.exe --install` cài cố định vào `%LOCALAPPDATA%\FloatDock\floatdock.exe`.
 
 ---
 
@@ -63,7 +70,6 @@
 ```json
 {
   "theme": "auto",
-  "background_opacity": 75,
   "auto_hide": "smart",
   "taskbar_mode": "coexist",
   "monitor_index": null,
@@ -94,7 +100,6 @@
 }
 ```
 
-- `background_opacity`: `0` đến `100` (mặc định `75` kính mờ chuẩn macOS; `0` là nền trong suốt hoàn toàn chỉ hiện icon nổi; `100` là nền đặc hoàn toàn).
 - `monitor_index`: `null` (mặc định: màn hình chính), hoặc `0`, `1`... để cố định sang một màn hình cụ thể.
 - `show_window_previews` / `preview_hover_delay_ms`: bật/tắt xem trước cửa sổ trực tiếp và thời gian giữ chuột (ms, mặc định `420`).
 - `weather_location`: `"auto"` (tự định vị), tên thành phố (ví dụ `"Hanoi"`, `"Ho Chi Minh"`), hoặc tọa độ `"21.0285,105.8542"`.
