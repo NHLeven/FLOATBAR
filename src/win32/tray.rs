@@ -1,7 +1,8 @@
 use crate::config::{AutoHideMode, DockConfig, TaskbarMode, ThemeMode};
 use crate::layout::RectF;
-use crate::model::{blend_over_premul, premul_bgra};
+use crate::model::{blend_over_premul, premul_bgra, AudioSnapshot, SystemSnapshot};
 use crate::weather::WeatherUnit;
+use crate::win32::audio::AudioOutputDevice;
 use crate::win32::dpi::MonitorInfo;
 use crate::win32::{to_wide, OwnedHbitmap, OwnedHicon, OwnedScreenDc};
 use std::mem::{size_of, zeroed};
@@ -54,6 +55,10 @@ pub const CMD_TOGGLE_WIFI_BTN: u32 = 1048;
 pub const CMD_TOGGLE_RECYCLE_BIN: u32 = 1049;
 pub const CMD_TOGGLE_DESKTOP_BTN: u32 = 1050;
 pub const CMD_TOGGLE_WINDOW_PREVIEWS: u32 = 1051;
+pub const CMD_TOGGLE_HOVER_BULGE: u32 = 1052;
+pub const CMD_TOGGLE_VOLUME_BTN: u32 = 1053;
+pub const CMD_TOGGLE_SYSTEM_BTN: u32 = 1054;
+pub const CMD_TOGGLE_SCREENSHOT_BTN: u32 = 1055;
 
 pub const CMD_OPACITY_0: u32 = 1060;
 pub const CMD_OPACITY_20: u32 = 1061;
@@ -107,6 +112,38 @@ pub const CMD_CLOCK_SETTINGS: u32 = 3402;
 pub const CMD_TRASH_OPEN: u32 = 3501;
 pub const CMD_TRASH_EMPTY: u32 = 3502;
 pub const CMD_TRASH_HIDE_ICON: u32 = 3503;
+
+pub const CMD_VOL_FLYOUT: u32 = 3601;
+pub const CMD_VOL_MUTE_TOGGLE: u32 = 3602;
+pub const CMD_VOL_SET_100: u32 = 3603;
+pub const CMD_VOL_SET_75: u32 = 3604;
+pub const CMD_VOL_SET_50: u32 = 3605;
+pub const CMD_VOL_SET_25: u32 = 3606;
+pub const CMD_VOL_INC_10: u32 = 3607;
+pub const CMD_VOL_DEC_10: u32 = 3608;
+pub const CMD_VOL_MEDIA_PLAY_PAUSE: u32 = 3609;
+pub const CMD_VOL_MEDIA_NEXT: u32 = 3610;
+pub const CMD_VOL_MEDIA_PREV: u32 = 3611;
+pub const CMD_VOL_MIXER: u32 = 3612;
+pub const CMD_VOL_SETTINGS: u32 = 3613;
+pub const CMD_VOL_HIDE_ICON: u32 = 3614;
+pub const CMD_AUDIO_DEVICE_BASE: u32 = 3650;
+
+pub const CMD_SYS_SNIP: u32 = 3701;
+pub const CMD_SYS_CLIPBOARD: u32 = 3702;
+pub const CMD_SYS_PROJECT: u32 = 3703;
+pub const CMD_SYS_QUICK_SETTINGS: u32 = 3704;
+pub const CMD_SYS_DISPLAY_SETTINGS: u32 = 3705;
+pub const CMD_SYS_NIGHT_LIGHT: u32 = 3706;
+pub const CMD_SYS_POWER_SETTINGS: u32 = 3707;
+pub const CMD_SYS_STORAGE_SETTINGS: u32 = 3708;
+pub const CMD_SYS_TASKMGR: u32 = 3709;
+pub const CMD_SYS_LOCK: u32 = 3710;
+pub const CMD_SYS_HIDE_ICON: u32 = 3711;
+
+pub const CMD_SHOT_SNIP: u32 = 3751;
+pub const CMD_SHOT_CLIPBOARD: u32 = 3752;
+pub const CMD_SHOT_HIDE_ICON: u32 = 3753;
 
 pub struct TrayManager {
     hwnd: HWND,
@@ -189,6 +226,13 @@ fn append_item(menu: HMENU, id: u32, label: &str, checked: bool) {
     }
 }
 
+fn append_disabled_header(menu: HMENU, label: &str) {
+    let w = to_wide(label);
+    unsafe {
+        AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, w.as_ptr());
+    }
+}
+
 unsafe fn track_menu(hwnd: HWND, menu: HMENU) -> Option<u32> {
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
@@ -221,13 +265,7 @@ pub fn show_main_dock_menu(
             return None;
         }
 
-        let ver_label = to_wide(&format!("FloatDock v{}", env!("CARGO_PKG_VERSION")));
-        AppendMenuW(
-            menu.0,
-            MF_STRING | MF_DISABLED | MF_GRAYED,
-            0,
-            ver_label.as_ptr(),
-        );
+        append_disabled_header(menu.0, &format!("FloatDock v{} (Pure Rust)", env!("CARGO_PKG_VERSION")));
         AppendMenuW(menu.0, MF_SEPARATOR, 0, null());
 
         // Display / Monitor submenu (strict single-monitor selection)
@@ -276,7 +314,7 @@ pub fn show_main_dock_menu(
             AppendMenuW(menu.0, MF_POPUP, ah_menu as usize, title.as_ptr());
         }
 
-        // Theme submenu
+        // Theme & Hover Effect submenu
         let th_menu = CreatePopupMenu();
         if !th_menu.is_null() {
             append_item(
@@ -297,7 +335,14 @@ pub fn show_main_dock_menu(
                 "Kính sáng (Light Glass)",
                 cfg.theme == ThemeMode::Light,
             );
-            let title = to_wide("Giao diện");
+            AppendMenuW(th_menu, MF_SEPARATOR, 0, null());
+            append_item(
+                th_menu,
+                CMD_TOGGLE_HOVER_BULGE,
+                "Hiệu ứng nổi & phát sáng khúc thanh Dock khi rê chuột",
+                cfg.hover_pill_bulge,
+            );
+            let title = to_wide("Giao diện & Hiệu ứng");
             AppendMenuW(menu.0, MF_POPUP, th_menu as usize, title.as_ptr());
         }
 
@@ -407,6 +452,12 @@ pub fn show_main_dock_menu(
             );
             append_item(
                 wid_menu,
+                CMD_TOGGLE_VOLUME_BTN,
+                "Nút Âm thanh đồng bộ & Đổi loa/tai nghe",
+                cfg.show_volume_button,
+            );
+            append_item(
+                wid_menu,
                 CMD_TOGGLE_WIFI_BTN,
                 "Nút Mạng Wi-Fi nhanh",
                 cfg.show_wifi_button,
@@ -416,6 +467,18 @@ pub fn show_main_dock_menu(
                 CMD_TOGGLE_BLUETOOTH_BTN,
                 "Nút Bluetooth nhanh",
                 cfg.show_bluetooth_button,
+            );
+            append_item(
+                wid_menu,
+                CMD_TOGGLE_SYSTEM_BTN,
+                "Tiện ích Hệ thống (Pin / CPU • RAM & Tác vụ nhanh)",
+                cfg.show_system_utility_button,
+            );
+            append_item(
+                wid_menu,
+                CMD_TOGGLE_SCREENSHOT_BTN,
+                "Nút Chụp màn hình nhanh (Win+Shift+S)",
+                cfg.show_screenshot_button,
             );
             append_item(
                 wid_menu,
@@ -606,6 +669,150 @@ pub fn show_bluetooth_context_menu(hwnd: HWND) -> Option<u32> {
         AppendMenuW(menu.0, MF_SEPARATOR, 0, null());
         append_item(menu.0, CMD_BT_WIFI, "Cài đặt Wi-Fi", false);
         append_item(menu.0, CMD_BT_SOUND, "Cài đặt Âm thanh", false);
+        track_menu(hwnd, menu.0)
+    }
+}
+
+pub fn show_volume_context_menu(
+    hwnd: HWND,
+    snapshot: &AudioSnapshot,
+    devices: &[AudioOutputDevice],
+) -> Option<u32> {
+    unsafe {
+        let menu = OwnedHmenu(CreatePopupMenu());
+        if menu.0.is_null() {
+            return None;
+        }
+
+        let hdr = if !snapshot.available {
+            "Âm thanh: Không có thiết bị đầu ra".to_string()
+        } else if snapshot.muted {
+            format!("Âm lượng: Đang tắt tiếng ({}%)", snapshot.volume_pct.min(100))
+        } else {
+            format!("Âm lượng hiện tại: {}%", snapshot.volume_pct.min(100))
+        };
+        append_disabled_header(menu.0, &hdr);
+
+        if !devices.is_empty() {
+            AppendMenuW(menu.0, MF_SEPARATOR, 0, null());
+            append_disabled_header(menu.0, "Thiết bị phát âm thanh đang dùng:");
+            for (idx, dev) in devices.iter().take(16).enumerate() {
+                let short_name: String = dev.name.chars().take(48).collect();
+                append_item(
+                    menu.0,
+                    CMD_AUDIO_DEVICE_BASE + idx as u32,
+                    &short_name,
+                    dev.is_default,
+                );
+            }
+        }
+
+        AppendMenuW(menu.0, MF_SEPARATOR, 0, null());
+        append_item(
+            menu.0,
+            CMD_VOL_MUTE_TOGGLE,
+            if snapshot.muted {
+                "Bật lại âm thanh (Unmute)"
+            } else {
+                "Tắt tiếng ngay (Mute - Chuột giữa)"
+            },
+            snapshot.muted,
+        );
+        append_item(menu.0, CMD_VOL_INC_10, "Tăng âm lượng (+10%)", false);
+        append_item(menu.0, CMD_VOL_DEC_10, "Giảm âm lượng (-10%)", false);
+
+        // Quick volume presets submenu
+        let preset_menu = CreatePopupMenu();
+        if !preset_menu.is_null() {
+            let cur = snapshot.volume_pct.min(100);
+            append_item(preset_menu, CMD_VOL_SET_100, "100% (Tối đa)", !snapshot.muted && cur == 100);
+            append_item(preset_menu, CMD_VOL_SET_75, "75% (Rõ ràng)", !snapshot.muted && cur == 75);
+            append_item(preset_menu, CMD_VOL_SET_50, "50% (Cân bằng)", !snapshot.muted && cur == 50);
+            append_item(preset_menu, CMD_VOL_SET_25, "25% (Nhỏ nhẹ)", !snapshot.muted && cur == 25);
+            let title = to_wide("Mức âm lượng nhanh");
+            AppendMenuW(menu.0, MF_POPUP, preset_menu as usize, title.as_ptr());
+        }
+
+        // Media transport controls submenu
+        let media_menu = CreatePopupMenu();
+        if !media_menu.is_null() {
+            append_item(media_menu, CMD_VOL_MEDIA_PLAY_PAUSE, "Phát / Tạm dừng (Play / Pause)", false);
+            append_item(media_menu, CMD_VOL_MEDIA_NEXT, "Bài tiếp theo (Next Track)", false);
+            append_item(media_menu, CMD_VOL_MEDIA_PREV, "Bài trước đó (Previous Track)", false);
+            let title = to_wide("Điều khiển Nhạc / Media");
+            AppendMenuW(menu.0, MF_POPUP, media_menu as usize, title.as_ptr());
+        }
+
+        AppendMenuW(menu.0, MF_SEPARATOR, 0, null());
+        append_item(menu.0, CMD_VOL_FLYOUT, "Bảng chọn âm thanh Windows", false);
+        append_item(menu.0, CMD_VOL_MIXER, "Bộ trộn âm lượng từng ứng dụng (Volume Mixer)", false);
+        append_item(menu.0, CMD_VOL_SETTINGS, "Cài đặt Âm thanh hệ thống...", false);
+        AppendMenuW(menu.0, MF_SEPARATOR, 0, null());
+        append_item(menu.0, CMD_VOL_HIDE_ICON, "Ẩn nút Âm thanh khỏi Dock", false);
+
+        track_menu(hwnd, menu.0)
+    }
+}
+
+pub fn show_system_utility_context_menu(hwnd: HWND, sys: &SystemSnapshot) -> Option<u32> {
+    unsafe {
+        let menu = OwnedHmenu(CreatePopupMenu());
+        if menu.0.is_null() {
+            return None;
+        }
+
+        let stats_hdr = if sys.has_battery {
+            let st = if sys.is_charging { "Đang sạc" } else { "Pin" };
+            format!(
+                "{}: {}% • CPU {}% • RAM {}% ({:.1}/{:.1} GB)",
+                st,
+                sys.battery_pct.min(100),
+                sys.cpu_pct.min(100),
+                sys.ram_pct.min(100),
+                sys.ram_used_gb,
+                sys.ram_total_gb
+            )
+        } else {
+            format!(
+                "CPU {}% • RAM {}% ({:.1}/{:.1} GB)",
+                sys.cpu_pct.min(100),
+                sys.ram_pct.min(100),
+                sys.ram_used_gb,
+                sys.ram_total_gb
+            )
+        };
+        append_disabled_header(menu.0, &stats_hdr);
+        AppendMenuW(menu.0, MF_SEPARATOR, 0, null());
+
+        append_item(menu.0, CMD_SYS_SNIP, "Chụp màn hình nhanh (Win+Shift+S)", false);
+        append_item(menu.0, CMD_SYS_CLIPBOARD, "Lịch sử Clipboard (Win+V)", false);
+        append_item(menu.0, CMD_SYS_PROJECT, "Chế độ nhiều màn hình (Win+P)", false);
+        append_item(menu.0, CMD_SYS_QUICK_SETTINGS, "Trung tâm điều khiển nhanh (Win+A)", false);
+        AppendMenuW(menu.0, MF_SEPARATOR, 0, null());
+        append_item(menu.0, CMD_SYS_DISPLAY_SETTINGS, "Cài đặt Màn hình & Độ sáng", false);
+        append_item(menu.0, CMD_SYS_NIGHT_LIGHT, "Chế độ Ánh sáng ban đêm (Night Light)", false);
+        append_item(menu.0, CMD_SYS_POWER_SETTINGS, "Cài đặt Nguồn điện & Pin", false);
+        append_item(menu.0, CMD_SYS_STORAGE_SETTINGS, "Dung lượng ổ đĩa (Storage)", false);
+        AppendMenuW(menu.0, MF_SEPARATOR, 0, null());
+        append_item(menu.0, CMD_SYS_TASKMGR, "Quản lý tác vụ (Task Manager)", false);
+        append_item(menu.0, CMD_SYS_LOCK, "Khóa máy ngay (Lock PC)", false);
+        AppendMenuW(menu.0, MF_SEPARATOR, 0, null());
+        append_item(menu.0, CMD_SYS_HIDE_ICON, "Ẩn tiện ích Hệ thống khỏi Dock", false);
+
+        track_menu(hwnd, menu.0)
+    }
+}
+
+pub fn show_screenshot_context_menu(hwnd: HWND) -> Option<u32> {
+    unsafe {
+        let menu = OwnedHmenu(CreatePopupMenu());
+        if menu.0.is_null() {
+            return None;
+        }
+        append_item(menu.0, CMD_SHOT_SNIP, "Chụp vùng màn hình (Win+Shift+S)", false);
+        append_item(menu.0, CMD_SHOT_CLIPBOARD, "Mở lịch sử Clipboard (Win+V)", false);
+        AppendMenuW(menu.0, MF_SEPARATOR, 0, null());
+        append_item(menu.0, CMD_SHOT_HIDE_ICON, "Ẩn nút Chụp màn hình khỏi Dock", false);
         track_menu(hwnd, menu.0)
     }
 }

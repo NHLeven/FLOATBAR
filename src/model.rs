@@ -1032,6 +1032,448 @@ impl IconImage {
             bgra_premul: pixels,
         }
     }
+
+    pub fn volume_tile_icon(size: u32, level: AudioVolumeLevel) -> Self {
+        let size = size.max(16);
+        let mut pixels = vec![0u32; (size * size) as usize];
+        let s = size as f32;
+        let cx = s * 0.5;
+        let cy = s * 0.5;
+        let half = s * 0.43;
+        let radius = s * 0.22;
+
+        let (top_c, bot_c) = match level {
+            AudioVolumeLevel::Muted => ((118u8, 62u8, 82u8), (64u8, 30u8, 44u8)),
+            _ => ((42u8, 128u8, 242u8), (22u8, 68u8, 178u8)),
+        };
+
+        let spk_y = s * 0.35;
+        let spk_x = s * 0.38;
+
+        for y in 0..size {
+            let fy = y as f32 + 0.5;
+            let ty = ((fy - (cy - half)) / (half * 2.0)).clamp(0.0, 1.0);
+            for x in 0..size {
+                let fx = x as f32 + 0.5;
+                let sdf = sd_rounded_box_px(fx, fy, cx, cy, half, half, radius);
+                let cov = smooth_cov(sdf);
+                if cov <= 0.0 {
+                    continue;
+                }
+
+                let mut r = lerp_u8(top_c.0, bot_c.0, ty) as f32;
+                let mut g = lerp_u8(top_c.1, bot_c.1, ty) as f32;
+                let mut b = lerp_u8(top_c.2, bot_c.2, ty) as f32;
+
+                if sdf > -1.3 && sdf <= 0.0 {
+                    let rim = 0.28 * (1.0 - ty * 0.65);
+                    r += (255.0 - r) * rim;
+                    g += (255.0 - g) * rim;
+                    b += (255.0 - b) * rim;
+                }
+
+                // Speaker body + flared acoustic cone in top half (leaving bottom for % label)
+                let box_d = sd_rounded_box_px(
+                    fx,
+                    fy,
+                    spk_x - s * 0.075,
+                    spk_y,
+                    s * 0.042,
+                    s * 0.055,
+                    s * 0.015,
+                );
+                let cone_t = ((fx - (spk_x - s * 0.05)) / (s * 0.10)).clamp(0.0, 1.0);
+                let cone_half_h = s * (0.05 + 0.075 * cone_t);
+                let cone_d = (fx - (spk_x - s * 0.005)).abs() - s * 0.052;
+                let cone_yd = (fy - spk_y).abs() - cone_half_h;
+                let spk_sdf = box_d.min(cone_d.max(cone_yd));
+                let mut sym_cov = smooth_cov(spk_sdf);
+
+                // Acoustic wave arcs or mute cross
+                match level {
+                    AudioVolumeLevel::Muted => {
+                        let mx = spk_x + s * 0.135;
+                        let arm = s * 0.058;
+                        let d1 = sd_segment_px(fx, fy, mx - arm, spk_y - arm, mx + arm, spk_y + arm)
+                            - s * 0.019;
+                        let d2 = sd_segment_px(fx, fy, mx - arm, spk_y + arm, mx + arm, spk_y - arm)
+                            - s * 0.019;
+                        let x_cov = smooth_cov(d1.min(d2));
+                        if x_cov > 0.0 {
+                            r = r * (1.0 - x_cov) + 255.0 * x_cov;
+                            g = g * (1.0 - x_cov) + 165.0 * x_cov;
+                            b = b * (1.0 - x_cov) + 175.0 * x_cov;
+                        }
+                    }
+                    _ => {
+                        let waves = match level {
+                            AudioVolumeLevel::Low => 1,
+                            AudioVolumeLevel::Medium => 2,
+                            AudioVolumeLevel::High => 3,
+                            AudioVolumeLevel::Muted => 0,
+                        };
+                        let arc_cx = spk_x + s * 0.02;
+                        let dx = fx - arc_cx;
+                        let dy = fy - spk_y;
+                        if dx > 0.0 && dy.abs() < dx * 0.92 {
+                            let dist = dx.hypot(dy);
+                            for wi in 0..waves {
+                                let rad = s * (0.095 + wi as f32 * 0.062);
+                                let arc_d = (dist - rad).abs() - s * 0.017;
+                                sym_cov = sym_cov.max(smooth_cov(arc_d));
+                            }
+                        }
+                    }
+                }
+
+                if sym_cov > 0.0 {
+                    r = r * (1.0 - sym_cov) + 255.0 * sym_cov;
+                    g = g * (1.0 - sym_cov) + 255.0 * sym_cov;
+                    b = b * (1.0 - sym_cov) + 255.0 * sym_cov;
+                }
+
+                let a = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
+                pixels[(y * size + x) as usize] = premul_bgra(
+                    r.round().clamp(0.0, 255.0) as u8,
+                    g.round().clamp(0.0, 255.0) as u8,
+                    b.round().clamp(0.0, 255.0) as u8,
+                    a,
+                );
+            }
+        }
+
+        Self {
+            width: size,
+            height: size,
+            bgra_premul: pixels,
+        }
+    }
+
+    pub fn system_utility_tile_icon(
+        size: u32,
+        has_battery: bool,
+        is_charging: bool,
+        pct: u8,
+    ) -> Self {
+        let size = size.max(16);
+        let mut pixels = vec![0u32; (size * size) as usize];
+        let s = size as f32;
+        let cx = s * 0.5;
+        let cy = s * 0.5;
+        let half = s * 0.43;
+        let radius = s * 0.22;
+
+        let (top_c, bot_c) = if has_battery {
+            if is_charging || pct >= 30 {
+                ((34u8, 178u8, 118u8), (18u8, 108u8, 72u8))
+            } else if pct >= 16 {
+                ((230u8, 154u8, 36u8), (168u8, 92u8, 16u8))
+            } else {
+                ((224u8, 68u8, 68u8), (148u8, 32u8, 36u8))
+            }
+        } else {
+            ((46u8, 86u8, 168u8), (24u8, 44u8, 96u8))
+        };
+
+        let fill_frac = (pct.min(100) as f32 / 100.0).clamp(0.08, 1.0);
+
+        for y in 0..size {
+            let fy = y as f32 + 0.5;
+            let ty = ((fy - (cy - half)) / (half * 2.0)).clamp(0.0, 1.0);
+            for x in 0..size {
+                let fx = x as f32 + 0.5;
+                let sdf = sd_rounded_box_px(fx, fy, cx, cy, half, half, radius);
+                let cov = smooth_cov(sdf);
+                if cov <= 0.0 {
+                    continue;
+                }
+
+                let mut r = lerp_u8(top_c.0, bot_c.0, ty) as f32;
+                let mut g = lerp_u8(top_c.1, bot_c.1, ty) as f32;
+                let mut b = lerp_u8(top_c.2, bot_c.2, ty) as f32;
+
+                if sdf > -1.3 && sdf <= 0.0 {
+                    let rim = 0.28 * (1.0 - ty * 0.65);
+                    r += (255.0 - r) * rim;
+                    g += (255.0 - g) * rim;
+                    b += (255.0 - b) * rim;
+                }
+
+                if has_battery {
+                    let by = s * 0.34;
+                    let bx = cx - s * 0.02;
+                    let outer_b =
+                        sd_rounded_box_px(fx, fy, bx, by, s * 0.20, s * 0.105, s * 0.035);
+                    let inner_b =
+                        sd_rounded_box_px(fx, fy, bx, by, s * 0.168, s * 0.073, s * 0.02);
+                    let ring_d = outer_b.max(-inner_b);
+                    let cap_d = sd_rounded_box_px(
+                        fx,
+                        fy,
+                        bx + s * 0.222,
+                        by,
+                        s * 0.018,
+                        s * 0.045,
+                        s * 0.01,
+                    );
+                    let frame_cov = smooth_cov(ring_d.min(cap_d));
+
+                    let bar_max_w = s * 0.145;
+                    let bar_half_w = bar_max_w * fill_frac;
+                    let bar_cx = (bx - bar_max_w) + bar_half_w;
+                    let fill_d =
+                        sd_rounded_box_px(fx, fy, bar_cx, by, bar_half_w, s * 0.055, s * 0.015);
+                    let fill_cov = smooth_cov(fill_d);
+
+                    let sym = frame_cov.max(fill_cov * 0.92);
+                    if sym > 0.0 {
+                        r = r * (1.0 - sym) + 255.0 * sym;
+                        g = g * (1.0 - sym) + 255.0 * sym;
+                        b = b * (1.0 - sym) + 255.0 * sym;
+                    }
+
+                    if is_charging {
+                        let b1 = sd_segment_px(fx, fy, bx + s * 0.02, by - s * 0.08, bx - s * 0.025, by);
+                        let b2 = sd_segment_px(fx, fy, bx - s * 0.025, by, bx + s * 0.025, by);
+                        let b3 = sd_segment_px(fx, fy, bx + s * 0.025, by, bx - s * 0.02, by + s * 0.08);
+                        let bolt_cov = smooth_cov(b1.min(b2).min(b3) - s * 0.016);
+                        if bolt_cov > 0.0 {
+                            r = r * (1.0 - bolt_cov) + 255.0 * bolt_cov;
+                            g = g * (1.0 - bolt_cov) + 232.0 * bolt_cov;
+                            b = b * (1.0 - bolt_cov) + 92.0 * bolt_cov;
+                        }
+                    }
+                } else {
+                    // Activity / System Monitor pulse waveform in top half
+                    let py = s * 0.35;
+                    let s1 = sd_segment_px(fx, fy, cx - s * 0.22, py, cx - s * 0.10, py);
+                    let s2 = sd_segment_px(fx, fy, cx - s * 0.10, py, cx - s * 0.04, py - s * 0.12);
+                    let s3 = sd_segment_px(fx, fy, cx - s * 0.04, py - s * 0.12, cx + s * 0.04, py + s * 0.10);
+                    let s4 = sd_segment_px(fx, fy, cx + s * 0.04, py + s * 0.10, cx + s * 0.10, py);
+                    let s5 = sd_segment_px(fx, fy, cx + s * 0.10, py, cx + s * 0.22, py);
+                    let wave_d = s1.min(s2).min(s3).min(s4).min(s5) - s * 0.020;
+                    let w_cov = smooth_cov(wave_d);
+                    if w_cov > 0.0 {
+                        r = r * (1.0 - w_cov) + 120.0 * w_cov;
+                        g = g * (1.0 - w_cov) + 245.0 * w_cov;
+                        b = b * (1.0 - w_cov) + 225.0 * w_cov;
+                    }
+                }
+
+                let a = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
+                pixels[(y * size + x) as usize] = premul_bgra(
+                    r.round().clamp(0.0, 255.0) as u8,
+                    g.round().clamp(0.0, 255.0) as u8,
+                    b.round().clamp(0.0, 255.0) as u8,
+                    a,
+                );
+            }
+        }
+
+        Self {
+            width: size,
+            height: size,
+            bgra_premul: pixels,
+        }
+    }
+
+    pub fn screenshot_icon(size: u32) -> Self {
+        let size = size.max(16);
+        let mut pixels = vec![0u32; (size * size) as usize];
+        let s = size as f32;
+        let cx = s * 0.5;
+        let cy = s * 0.5;
+        let half = s * 0.43;
+        let radius = s * 0.22;
+
+        for y in 0..size {
+            let fy = y as f32 + 0.5;
+            let ty = ((fy - (cy - half)) / (half * 2.0)).clamp(0.0, 1.0);
+            for x in 0..size {
+                let fx = x as f32 + 0.5;
+                let sdf = sd_rounded_box_px(fx, fy, cx, cy, half, half, radius);
+                let cov = smooth_cov(sdf);
+                if cov <= 0.0 {
+                    continue;
+                }
+
+                let mut r = lerp_u8(138, 82, ty) as f32;
+                let mut g = lerp_u8(92, 46, ty) as f32;
+                let mut b = lerp_u8(246, 178, ty) as f32;
+
+                if sdf > -1.3 && sdf <= 0.0 {
+                    let rim = 0.28 * (1.0 - ty * 0.65);
+                    r += (255.0 - r) * rim;
+                    g += (255.0 - g) * rim;
+                    b += (255.0 - b) * rim;
+                }
+
+                // Crisp viewfinder brackets + center lens ring
+                let qx = (fx - cx).abs();
+                let qy = (fy - cy).abs();
+                let bh = sd_segment_px(qx, qy, s * 0.14, s * 0.24, s * 0.24, s * 0.24);
+                let bv = sd_segment_px(qx, qy, s * 0.24, s * 0.14, s * 0.24, s * 0.24);
+                let lens = (sd_circle_px(fx, fy, cx, cy, s * 0.095)).abs();
+                let dot = sd_circle_px(fx, fy, cx, cy, s * 0.032);
+                let sym_d = (bh.min(bv).min(lens) - s * 0.020).min(dot);
+                let sym_cov = smooth_cov(sym_d);
+                if sym_cov > 0.0 {
+                    r = r * (1.0 - sym_cov) + 255.0 * sym_cov;
+                    g = g * (1.0 - sym_cov) + 255.0 * sym_cov;
+                    b = b * (1.0 - sym_cov) + 255.0 * sym_cov;
+                }
+
+                let a = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
+                pixels[(y * size + x) as usize] = premul_bgra(
+                    r.round().clamp(0.0, 255.0) as u8,
+                    g.round().clamp(0.0, 255.0) as u8,
+                    b.round().clamp(0.0, 255.0) as u8,
+                    a,
+                );
+            }
+        }
+
+        Self {
+            width: size,
+            height: size,
+            bgra_premul: pixels,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioVolumeLevel {
+    Muted,
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioSnapshot {
+    pub volume_pct: u8,
+    pub muted: bool,
+    pub device_name: String,
+    pub available: bool,
+}
+
+impl Default for AudioSnapshot {
+    fn default() -> Self {
+        Self {
+            volume_pct: 65,
+            muted: false,
+            device_name: "System Audio".to_string(),
+            available: true,
+        }
+    }
+}
+
+impl AudioSnapshot {
+    pub fn level(&self) -> AudioVolumeLevel {
+        if !self.available || self.muted || self.volume_pct == 0 {
+            AudioVolumeLevel::Muted
+        } else if self.volume_pct <= 33 {
+            AudioVolumeLevel::Low
+        } else if self.volume_pct <= 67 {
+            AudioVolumeLevel::Medium
+        } else {
+            AudioVolumeLevel::High
+        }
+    }
+
+    pub fn short_label(&self) -> String {
+        if !self.available {
+            "--".to_string()
+        } else if self.muted {
+            "TẮT".to_string()
+        } else {
+            format!("{}%", self.volume_pct.min(100))
+        }
+    }
+
+    pub fn tooltip_text(&self) -> String {
+        if !self.available {
+            "Âm thanh: Không tìm thấy thiết bị đầu ra".to_string()
+        } else if self.muted {
+            format!(
+                "Âm thanh: Đã tắt tiếng ({}%) • {} (Cuộn chuột chỉnh âm lượng)",
+                self.volume_pct.min(100),
+                self.device_name
+            )
+        } else {
+            format!(
+                "Âm thanh: {}% • {} (Cuộn chuột chỉnh âm lượng)",
+                self.volume_pct.min(100),
+                self.device_name
+            )
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SystemSnapshot {
+    pub cpu_pct: u8,
+    pub ram_pct: u8,
+    pub ram_used_gb: f32,
+    pub ram_total_gb: f32,
+    pub has_battery: bool,
+    pub battery_pct: u8,
+    pub is_charging: bool,
+}
+
+impl Default for SystemSnapshot {
+    fn default() -> Self {
+        Self {
+            cpu_pct: 8,
+            ram_pct: 42,
+            ram_used_gb: 6.7,
+            ram_total_gb: 16.0,
+            has_battery: false,
+            battery_pct: 100,
+            is_charging: false,
+        }
+    }
+}
+
+impl SystemSnapshot {
+    pub fn primary_pct(&self) -> u8 {
+        if self.has_battery {
+            self.battery_pct.min(100)
+        } else {
+            self.ram_pct.min(100)
+        }
+    }
+
+    pub fn short_label(&self) -> String {
+        format!("{}%", self.primary_pct())
+    }
+
+    pub fn tooltip_text(&self) -> String {
+        if self.has_battery {
+            let state = if self.is_charging {
+                "Đang sạc"
+            } else {
+                "Dùng pin"
+            };
+            format!(
+                "Pin: {}% ({}) • CPU {}% • RAM {}% ({:.1}/{:.1} GB)",
+                self.battery_pct.min(100),
+                state,
+                self.cpu_pct.min(100),
+                self.ram_pct.min(100),
+                self.ram_used_gb,
+                self.ram_total_gb
+            )
+        } else {
+            format!(
+                "Hệ thống: CPU {}% • RAM {}% ({:.1}/{:.1} GB) — Tiện ích nhanh",
+                self.cpu_pct.min(100),
+                self.ram_pct.min(100),
+                self.ram_used_gb,
+                self.ram_total_gb
+            )
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1062,6 +1504,18 @@ pub enum DockItemKind {
     Separator,
     Wifi,
     Bluetooth,
+    Volume {
+        volume_pct: u8,
+        muted: bool,
+        short_label: String,
+    },
+    SystemUtility {
+        short_label: String,
+        has_battery: bool,
+        is_charging: bool,
+        pct: u8,
+    },
+    Screenshot,
     ToggleTaskbar {
         windows_taskbar_visible: bool,
     },
@@ -1587,6 +2041,7 @@ pub struct UtilIconSet {
     pub start: Arc<IconImage>,
     pub wifi: Arc<IconImage>,
     pub bluetooth: Arc<IconImage>,
+    pub screenshot: Arc<IconImage>,
     pub taskbar_on: Arc<IconImage>,
     pub taskbar_off: Arc<IconImage>,
     pub clock_dark: Arc<IconImage>,
@@ -1601,6 +2056,7 @@ impl Default for UtilIconSet {
             start: Arc::new(IconImage::start_menu_icon(64)),
             wifi: Arc::new(IconImage::wifi_icon(64)),
             bluetooth: Arc::new(IconImage::bluetooth_icon(64)),
+            screenshot: Arc::new(IconImage::screenshot_icon(64)),
             taskbar_on: Arc::new(IconImage::taskbar_toggle_icon(64, true)),
             taskbar_off: Arc::new(IconImage::taskbar_toggle_icon(64, false)),
             clock_dark: Arc::new(IconImage::clock_tile_background(88, 64, true)),
@@ -1615,6 +2071,13 @@ pub struct MergeOptions<'a> {
     pub show_start: bool,
     pub show_wifi: bool,
     pub show_bluetooth: bool,
+    pub show_volume: bool,
+    pub audio: &'a AudioSnapshot,
+    pub volume_icon: Option<Arc<IconImage>>,
+    pub show_system_utility: bool,
+    pub system: &'a SystemSnapshot,
+    pub system_icon: Option<Arc<IconImage>>,
+    pub show_screenshot: bool,
     pub show_taskbar_toggle: bool,
     pub windows_taskbar_visible: bool,
     pub show_weather: bool,
@@ -1635,7 +2098,7 @@ pub fn merge_dock_items(
     opts: &MergeOptions<'_>,
     util_icons: &UtilIconSet,
 ) -> Vec<DockItem> {
-    let mut items = Vec::with_capacity(pinned.len() + running.len() + 11);
+    let mut items = Vec::with_capacity(pinned.len() + running.len() + 14);
     let mut running_by_key: HashMap<String, &RunningAppGroup> = HashMap::new();
     let mut running_by_aumid: HashMap<String, &RunningAppGroup> = HashMap::new();
     for group in running {
@@ -1755,6 +2218,9 @@ pub fn merge_dock_items(
 
     let has_right_section = opts.show_wifi
         || opts.show_bluetooth
+        || opts.show_volume
+        || opts.show_system_utility
+        || opts.show_screenshot
         || opts.show_taskbar_toggle
         || opts.show_weather
         || opts.show_clock
@@ -1767,6 +2233,23 @@ pub fn merge_dock_items(
             title: String::new(),
             kind: DockItemKind::Separator,
             icon: None,
+            width_ratio: 1.0,
+        });
+    }
+
+    if opts.show_volume {
+        let v_icon = opts.volume_icon.clone().unwrap_or_else(|| {
+            Arc::new(IconImage::volume_tile_icon(64, opts.audio.level()))
+        });
+        items.push(DockItem {
+            id: "util:volume".to_string(),
+            title: opts.audio.tooltip_text(),
+            kind: DockItemKind::Volume {
+                volume_pct: opts.audio.volume_pct.min(100),
+                muted: opts.audio.muted,
+                short_label: opts.audio.short_label(),
+            },
+            icon: Some(v_icon),
             width_ratio: 1.0,
         });
     }
@@ -1787,6 +2270,40 @@ pub fn merge_dock_items(
             title: "Bluetooth & Quick Settings".to_string(),
             kind: DockItemKind::Bluetooth,
             icon: Some(util_icons.bluetooth.clone()),
+            width_ratio: 1.0,
+        });
+    }
+
+    if opts.show_system_utility {
+        let pct = opts.system.primary_pct();
+        let s_icon = opts.system_icon.clone().unwrap_or_else(|| {
+            Arc::new(IconImage::system_utility_tile_icon(
+                64,
+                opts.system.has_battery,
+                opts.system.is_charging,
+                pct,
+            ))
+        });
+        items.push(DockItem {
+            id: "util:system".to_string(),
+            title: opts.system.tooltip_text(),
+            kind: DockItemKind::SystemUtility {
+                short_label: opts.system.short_label(),
+                has_battery: opts.system.has_battery,
+                is_charging: opts.system.is_charging,
+                pct,
+            },
+            icon: Some(s_icon),
+            width_ratio: 1.0,
+        });
+    }
+
+    if opts.show_screenshot {
+        items.push(DockItem {
+            id: "util:screenshot".to_string(),
+            title: "Chụp màn hình nhanh (Win+Shift+S)".to_string(),
+            kind: DockItemKind::Screenshot,
+            icon: Some(util_icons.screenshot.clone()),
             width_ratio: 1.0,
         });
     }
@@ -1992,12 +2509,34 @@ mod tests {
         ];
 
         let util_icons = UtilIconSet::default();
+        let audio = AudioSnapshot {
+            volume_pct: 72,
+            muted: false,
+            device_name: "Realtek Speakers".to_string(),
+            available: true,
+        };
+        let system = SystemSnapshot {
+            cpu_pct: 14,
+            ram_pct: 48,
+            ram_used_gb: 7.7,
+            ram_total_gb: 16.0,
+            has_battery: true,
+            battery_pct: 85,
+            is_charging: true,
+        };
         let weather = WeatherInfo::from_wmo_code(28.0, 0, true, "Hanoi".to_string());
         let clock = ClockSnapshot::from_parts(2026, 12, 7, 1, 9, 7);
         let opts = MergeOptions {
             show_start: true,
             show_wifi: true,
             show_bluetooth: true,
+            show_volume: true,
+            audio: &audio,
+            volume_icon: None,
+            show_system_utility: true,
+            system: &system,
+            system_icon: None,
+            show_screenshot: true,
             show_taskbar_toggle: true,
             windows_taskbar_visible: true,
             show_weather: true,
@@ -2012,7 +2551,7 @@ mod tests {
         };
         let merged = merge_dock_items(&pinned, &running, &HashMap::new(), &opts, &util_icons);
 
-        assert_eq!(merged.len(), 14);
+        assert_eq!(merged.len(), 17);
         assert!(matches!(merged[0].kind, DockItemKind::StartMenu));
         assert!(merged[1].is_separator());
         assert!(merged[2].is_running());
@@ -2024,14 +2563,17 @@ mod tests {
         assert!(merged[4].is_separator());
         assert!(merged[5].is_running());
         assert!(merged[6].is_separator());
-        assert!(matches!(merged[7].kind, DockItemKind::Wifi));
-        assert!(matches!(merged[8].kind, DockItemKind::Bluetooth));
-        assert!(matches!(merged[9].kind, DockItemKind::ToggleTaskbar { .. }));
-        assert!(matches!(merged[10].kind, DockItemKind::Weather { .. }));
-        assert!(matches!(merged[11].kind, DockItemKind::Clock { .. }));
-        assert!((merged[11].width_ratio - 1.36).abs() < 0.01);
-        assert!(matches!(merged[12].kind, DockItemKind::ShowDesktop));
-        assert!(matches!(merged[13].kind, DockItemKind::RecycleBin));
+        assert!(matches!(merged[7].kind, DockItemKind::Volume { volume_pct: 72, muted: false, .. }));
+        assert!(matches!(merged[8].kind, DockItemKind::Wifi));
+        assert!(matches!(merged[9].kind, DockItemKind::Bluetooth));
+        assert!(matches!(merged[10].kind, DockItemKind::SystemUtility { pct: 85, has_battery: true, .. }));
+        assert!(matches!(merged[11].kind, DockItemKind::Screenshot));
+        assert!(matches!(merged[12].kind, DockItemKind::ToggleTaskbar { .. }));
+        assert!(matches!(merged[13].kind, DockItemKind::Weather { .. }));
+        assert!(matches!(merged[14].kind, DockItemKind::Clock { .. }));
+        assert!((merged[14].width_ratio - 1.36).abs() < 0.01);
+        assert!(matches!(merged[15].kind, DockItemKind::ShowDesktop));
+        assert!(matches!(merged[16].kind, DockItemKind::RecycleBin));
     }
 
     #[test]
@@ -2124,6 +2666,14 @@ mod tests {
             IconImage::start_menu_icon(64),
             IconImage::wifi_icon(64),
             IconImage::bluetooth_icon(64),
+            IconImage::volume_tile_icon(64, AudioVolumeLevel::Muted),
+            IconImage::volume_tile_icon(64, AudioVolumeLevel::Low),
+            IconImage::volume_tile_icon(64, AudioVolumeLevel::Medium),
+            IconImage::volume_tile_icon(64, AudioVolumeLevel::High),
+            IconImage::system_utility_tile_icon(64, true, true, 88),
+            IconImage::system_utility_tile_icon(64, true, false, 12),
+            IconImage::system_utility_tile_icon(64, false, false, 42),
+            IconImage::screenshot_icon(64),
             IconImage::taskbar_toggle_icon(64, true),
             IconImage::taskbar_toggle_icon(64, false),
             IconImage::weather_tile_icon(64, WeatherCondition::ClearDay),

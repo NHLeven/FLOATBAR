@@ -82,6 +82,8 @@ pub struct DockConfig {
     pub theme: ThemeMode,
     #[serde(default = "default_background_opacity")]
     pub background_opacity: u8,
+    #[serde(default = "default_true")]
+    pub hover_pill_bulge: bool,
     #[serde(default)]
     pub auto_hide: AutoHideMode,
     #[serde(default)]
@@ -121,6 +123,12 @@ pub struct DockConfig {
     #[serde(default = "default_true")]
     pub show_bluetooth_button: bool,
     #[serde(default = "default_true")]
+    pub show_volume_button: bool,
+    #[serde(default = "default_true")]
+    pub show_system_utility_button: bool,
+    #[serde(default)]
+    pub show_screenshot_button: bool,
+    #[serde(default = "default_true")]
     pub show_taskbar_toggle_button: bool,
     #[serde(default = "default_true")]
     pub show_weather_widget: bool,
@@ -143,6 +151,7 @@ impl Default for DockConfig {
         Self {
             theme: ThemeMode::Auto,
             background_opacity: default_background_opacity(),
+            hover_pill_bulge: true,
             auto_hide: AutoHideMode::Smart,
             taskbar_mode: TaskbarMode::Coexist,
             monitor_index: None,
@@ -162,6 +171,9 @@ impl Default for DockConfig {
             show_start_button: true,
             show_wifi_button: true,
             show_bluetooth_button: true,
+            show_volume_button: true,
+            show_system_utility_button: true,
+            show_screenshot_button: false,
             show_taskbar_toggle_button: true,
             show_weather_widget: true,
             show_clock_widget: true,
@@ -503,6 +515,7 @@ mod tests {
 
         assert_eq!(cfg.theme, ThemeMode::Dark);
         assert_eq!(cfg.background_opacity, 75);
+        assert!(cfg.hover_pill_bulge);
         assert_eq!(cfg.auto_hide, AutoHideMode::Smart);
         assert_eq!(cfg.taskbar_mode, TaskbarMode::Coexist);
         assert_eq!(cfg.icon_size, 52.0);
@@ -519,6 +532,9 @@ mod tests {
         assert!(cfg.show_start_button);
         assert!(cfg.show_wifi_button);
         assert!(cfg.show_bluetooth_button);
+        assert!(cfg.show_volume_button);
+        assert!(cfg.show_system_utility_button);
+        assert!(!cfg.show_screenshot_button);
         assert!(cfg.show_taskbar_toggle_button);
         assert!(cfg.show_weather_widget);
         assert!(cfg.show_clock_widget);

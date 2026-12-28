@@ -1,62 +1,53 @@
-# FloatDock v0.3.2 — Thanh Taskbar Bồng Bềnh Chuẩn macOS Cho Windows
+# FloatDock v0.4.0 — Thanh Taskbar Bồng Bềnh Chuẩn macOS Cho Windows (100% Pure Rust)
 
-**FloatDock** là ứng dụng desktop nhẹ viết hoàn toàn bằng **Rust + Win32 Native API**, tái tạo thanh Dock kính mờ nổi chuẩn macOS trên Windows 10/11 với tiêu chí: **khởi chạy nền từ lúc mở máy, RAM siêu thấp (~4–9 MB), 0% CPU khi nghỉ, hiển thị gọn trên 1 màn hình khi dùng đa màn hình, tùy chỉnh độ trong suốt nền 0%–100%, đầy đủ Start / Wi-Fi / Bluetooth / Thời tiết / Đồng hồ, xem trước cửa sổ trực tiếp khi giữ chuột và hỗ trợ thay thế hoàn toàn Taskbar gốc của Windows**.
+**FloatDock** là ứng dụng desktop siêu nhẹ được lập trình **100% bằng ngôn ngữ Rust thuần (`Pure Rust` + Win32 / COM Native FFI — không dùng bất kỳ script PowerShell, C#, C++, Python hay WebView/JS nào trong ứng dụng)**, tái tạo thanh Dock kính mờ nổi chuẩn macOS trên Windows 10/11 với tiêu chí: **khởi chạy nền từ lúc mở máy, RAM siêu thấp (~4–9 MB), 0.0% CPU khi nghỉ, hiển thị gọn trên 1 màn hình khi dùng đa màn hình, hiệu ứng thanh Dock nổi sóng & phát sáng theo vị trí chuột, đồng bộ âm thanh hệ thống hai chiều thời gian thực & đổi thiết bị loa/tai nghe 1 chạm, theo dõi Pin/CPU/RAM + tiện ích hệ thống nhanh**.
 
 ![FloatDock Dark Theme Preview](preview_dark.png)
 ![FloatDock Light Theme Preview](preview_light.png)
 
 ---
 
-## 1. Tính năng nổi bật (v0.3.2)
+## 1. Tính năng nổi bật (v0.4.0)
 
-1. **Sửa triệt để lỗi mất icon ứng dụng Xbox / UWP / MSIXVC khi thu nhỏ hoặc ẩn app xuống nền (Mới ở v0.3.2)**:
-   - **Giữ nguyên icon trên Dock khi thu nhỏ (`—`) cửa sổ UWP/Xbox bị DWM Cloak**: Xử lý đúng cơ chế `DWMWA_CLOAKED` + `IsIconic` và `SHGetPropertyStoreForWindow` (`PKEY_AppUserModel_ID`) + sự kiện `EVENT_OBJECT_CLOAKED`/`UNCLOAKED`, đảm bảo khi bấm thu nhỏ (`—`) các app Xbox, Store, Settings, Photos... icon không bao giờ biến mất khỏi Dock và nhấp vào là khôi phục ngay.
-   - **Trích xuất logo chính thức từ `FOLDERID_AppsFolder` & lưu cache bền vững**: Dùng `SHCreateItemInKnownFolder(FOLDERID_AppsFolder)` ưu tiên `SIIGBF_BIGGERSIZEOK` (kích hoạt `IThumbnailProvider` MRT của gói MSIX cho `XboxPcApp.exe` / `C:\XboxGames\...`), hỗ trợ đọc `AppxManifest.xml` đa dòng + `MicrosoftGame.config` và lưu đệm icon thật vào `%APPDATA%\FloatDock\icons\` để khi ẩn/đóng Xbox xuống khay hệ thống icon Xbox vẫn luôn hiển thị sắc nét.
-2. **Nền Dock trong suốt tùy chỉnh được độ trong 0%–100%**:
-   - Chuột phải lên Dock hoặc khay hệ thống → **`Độ trong suốt nền Dock (...)`** để chọn nhanh từ **`0%` (Trong suốt hoàn toàn — chỉ nổi Icon trên màn hình)**, `20%`, `40%`, `60%`, `75%` (chuẩn kính mờ macOS), `90%`, `100%` (đặc hoàn toàn), hoặc tăng/giảm từng bước `±10%` (và tùy chỉnh số bất kỳ `0..=100` qua `background_opacity` trong `config.json`).
-   - Ở mức `0%` nền trong suốt tuyệt đối, FloatDock vẫn duy trì lớp hit-test vô hình (`alpha = 1/255`) bên trong vùng Dock giúp hiệu ứng phóng đại icon khi lướt chuột và menu chuột phải không bị đứt quãng ở khe hở giữa các icon.
-3. **Sửa triệt để ghim & khởi chạy ứng dụng Microsoft Store / Spotify / Xbox / Squirrel**:
-   - **Khởi chạy chuẩn Store/MSIX, Xbox, Spotify & Squirrel**: Tự phát hiện `AUMID` và tự nâng cấp đường dẫn `C:\Program Files\WindowsApps\...` hoặc `C:\XboxGames\...` sang `shell:AppsFolder\<AUMID>`, đánh thức mượt các app ẩn dưới khay hệ thống, bổ sung thư mục làm việc (`lpDirectory`), tự dò bản cập nhật `app-*` của Squirrel (Discord/Slack) và chống nảy thu nhỏ khi double-click.
-4. **Xem trước trực tiếp cửa sổ/tab khi giữ chuột lâu & Cố định vị trí icon**:
-   - Giữ chuột trên bất kỳ biểu tượng ứng dụng đang mở nào (~`420ms`) sẽ hiện popup thẻ kính **DWM GPU Live Thumbnails** xem trước trực tiếp các cửa sổ và hỗ trợ đóng nhanh từng cửa sổ bằng nút `×`.
-   - Đồng bộ khóa chuẩn `canonical_app_key` + `AUMID` giữ cố định tuyệt đối vị trí icon trên Dock và thứ tự thẻ xem trước khi chuyển đổi tab/cửa sổ.
-5. **Thay thế Taskbar gốc tràn 100% full màn hình + Tác vụ nhanh Start / Wi-Fi / Bluetooth / Thời tiết / Đồng hồ / Thùng rác**:
-   - Thu hồi toàn bộ `WorkArea` trên mọi màn hình khi ẩn Taskbar gốc để cửa sổ full màn hình không còn dải trống bên dưới; khóa chặt Dock trên **1 màn hình duy nhất** khi dùng đa màn hình; cài cố định vào `%LOCALAPPDATA%\FloatDock\floatdock.exe` bằng `--install`.
-
----
-
-## 2. Phân tích lựa chọn ngôn ngữ tối ưu
-
-| Tiêu chí | **Rust + Win32 Native (Lựa chọn)** | C++ / Win32 | C# / WPF / WinUI 3 | Go + Win32 | Tauri / Electron / Python |
-|---|---|---|---|---|---|
-| **RAM khi chạy nền** | **~4 – 9 MB** (tự cắt working set khi nghỉ) | ~4 – 9 MB | ~45 – 120 MB (.NET CLR) | ~12 – 25 MB (GC heap) | ~100 – 350 MB (WebView2 / Chromium / VM) |
-| **CPU khi không di chuột** | **0.0%** (event-driven, tắt timer khi đứng yên) | 0.0% | ~0.1 – 0.5% | ~0.1% (GC background) | ~0.5 – 2.0% |
-| **Kích thước file `.exe`** | **~743 KB** (1 file duy nhất, không cần cài runtime) | ~350 KB (có thể cần VC++ Redist) | Cần .NET Runtime / bundle ~60 MB | ~2 – 5 MB | ~10 – 120 MB |
-| **Độ an toàn chạy nền 24/7** | **Rất cao** (RAII tự giải phóng 100% GDI/DWM/Win32/WinHTTP handle) | Dễ rò rỉ handle/UB nếu sơ sót | Phụ thuộc GC | GC giữ heap | Nặng RAM theo thời gian |
-| **Xung đột hệ điều hành** | **Không** (100% user-mode tách biệt) | Không | Không | Không | Không |
-
-**Kiến trúc tối ưu tài nguyên**:
-- Dùng **1 cửa sổ `WS_EX_LAYERED` duy nhất** cho thanh Dock với `UpdateLayeredWindow` + popup xem trước sử dụng **DWM Thumbnail GPU Compositor** gốc của Windows (0% tải CPU khi hiển thị video/trình duyệt trực tiếp, tự giải phóng handle ngay khi đóng popup).
-- Không dùng WebView2/Chromium, không inject DLL vào `explorer.exe`, không sửa file hệ thống, không cài global mouse hook `WH_MOUSE_LL`, không cần quyền Administrator/UAC.
+1. **100% Mã nguồn Rust thuần (`Pure Rust`)**:
+   - Toàn bộ kiến trúc ứng dụng (`src/**/*.rs`, `build.rs`, `Cargo.toml`) được viết 100% bằng **Rust** (giao tiếp trực tiếp với Windows Kernel, GDI/GDI+, DWM, Shell COM và Core Audio COM qua FFI an toàn RAII; hoàn toàn không gọi PowerShell, `cmd.exe` hay `rundll32.exe`).
+2. **Hiệu ứng Hover làm nổi khúc thanh Taskbar tại ứng dụng đang trỏ chuột (Mới ở v0.4.0)**:
+   - Khi rê chuột tới bất kỳ ứng dụng hay tiện ích nào, không chỉ icon phóng đại mượt kiểu macOS mà **chính khúc thanh kính mờ (taskbar pill) bên dưới ứng dụng đó cũng nhô vồng lên mềm mại (Gaussian liquid-glass arch)**, kết hợp **vầng sáng spotlight kính mờ + viền phản quang đỉnh sóng + đế kính sáng (illuminated slot pedestal)** ôm sát dưới chân ứng dụng.
+   - Chuyển động lò xo mượt 60 FPS khi lướt ngang qua các icon và tự hạ phẳng êm ái khi rời chuột (có thể bật/tắt nhanh trong menu **`Giao diện & Hiệu ứng`** → `hover_pill_bulge`).
+3. **Đồng bộ Âm thanh đang dùng 2 chiều thời gian thực & Đổi thiết bị phát 1 chạm (Mới ở v0.4.0)**:
+   - Kết nối trực tiếp **Windows Core Audio COM** (`IMMDeviceEnumerator`, `IMMNotificationClient`, `IAudioEndpointVolume`, `IAudioEndpointVolumeCallback`, `IPolicyConfig`) theo cơ chế **100% hướng sự kiện (0.00% CPU khi nghỉ)**:
+     - Tự động đồng bộ tức thì mức `%` âm lượng, trạng thái `Mute` và thiết bị phát mặc định ngay khi bạn bấm phím cứng âm lượng trên bàn phím/tai nghe, đổi tai nghe Bluetooth/USB hoặc chỉnh trong Windows.
+     - **Cuộn con lăn chuột** trực tiếp trên nút Âm thanh của Dock để tăng/giảm âm lượng mượt mà (`±4%` mỗi nấc), **nhấn chuột giữa** để Tắt/Bật tiếng tức thì (`Mute`), **nhấn chuột trái** mở bảng Âm thanh nhanh của Windows.
+     - **Nhấn chuột phải** vào nút Âm thanh để **chuyển đổi ngay thiết bị đầu ra đang dùng** (Loa ngoài, Tai nghe, Bluetooth, màn hình HDMI...), chọn mức âm lượng nhanh (`100% / 75% / 50% / 25%`), điều khiển nhạc (`Play/Pause`, `Next`, `Previous`) hoặc mở `Volume Mixer`.
+4. **Tiện ích Hệ thống thông minh (Pin & Sạc / CPU & RAM, Chụp màn hình, Clipboard, Đa màn hình)**:
+   - Tự động nhận diện **Laptop** (hiển thị `% Pin` + tia sét trạng thái sạc thời gian thực qua `WM_POWERBROADCAST`) hoặc **PC để bàn** (hiển thị `% RAM` + thông số `CPU % • RAM GB` qua `GetSystemTimes` & `GlobalMemoryStatusEx`).
+   - Menu chuột phải tích hợp đầy đủ tác vụ hệ thống 1 chạm: **Chụp màn hình (`Win+Shift+S`)**, **Lịch sử Clipboard (`Win+V`)**, **Chế độ chiếu đa màn hình (`Win+P`)**, **Ánh sáng ban đêm (Night Light)**, **Cài đặt Màn hình / Nguồn & Pin / Dung lượng ổ đĩa**, **Task Manager**, **Khóa máy nhanh (`LockWorkStation`)**, cùng tùy chọn hiển thị nút **Chụp màn hình riêng** ngay trên Dock.
+5. **Tương thích hoàn hảo Xbox / Spotify / Store (UWP & MSIXVC) + Độ trong suốt nền 0%–100% + Xem trước cửa sổ DWM**:
+   - Giữ nguyên icon Xbox/UWP khi thu nhỏ (`DWMWA_CLOAKED` + `PKEY_AppUserModel_ID`), trích xuất icon gốc từ `FOLDERID_AppsFolder` + cache đĩa `%APPDATA%\FloatDock\icons\`, tùy chỉnh nền trong suốt `0%–100%`, xem trước trực tiếp cửa sổ DWM GPU khi giữ chuột và thay thế gọn Taskbar gốc trên hệ thống đa màn hình.
 
 ---
 
-## 3. Hướng dẫn cài đặt, nâng cấp & khởi chạy cùng Windows
+## 2. Kiến trúc 100% Pure Rust tối ưu tài nguyên
 
-1. **Cài đặt cố định (Khuyên dùng để không bao giờ bị quay lại bản cũ khi restart)**:
-   - Mở `floatdock.exe` → chuột phải vào thanh Dock hoặc khay hệ thống → chọn **`Cài đặt cố định vào hệ thống (Khuyên dùng)`**.
-   - Hoặc chạy từ PowerShell:
-     ```powershell
-     .\floatdock.exe --install
-     ```
-   - FloatDock sẽ tự tắt bản cũ (nếu có), chép bản mới vào `%LOCALAPPDATA%\FloatDock\floatdock.exe`, cập nhật khóa Startup về đúng đường dẫn duy nhất đó và khởi chạy ngay.
-2. **Nâng cấp phiên bản mới**:
-   - Chỉ cần tải `floatdock.exe` mới về và chạy `--install` (hoặc chọn `Cài đặt cố định vào hệ thống` trong menu). Ngay cả khi chạy trực tiếp từ thư mục khác, bản mới cũng tự tắt bản cũ đang chạy và tự cập nhật đường dẫn Startup Registry sang vị trí mới.
-3. **Bật/tắt các nút tiện ích (Wi-Fi, Bluetooth, Recycle Bin, Xem trước cửa sổ...)**:
-   - Chuột phải lên vùng trống thanh Dock hoặc biểu tượng FloatDock ở khay hệ thống → **`Tiện ích & Tác vụ nhanh`** → tích chọn hoặc bỏ chọn từng mục theo ý muốn.
-4. **Thay thế Taskbar gốc chỉ với 1 cú nhấp**:
-   - Nhấn trực tiếp vào icon **Bật/tắt Taskbar** trên Dock để chuyển ngay giữa **Ẩn Taskbar gốc (tràn 100% full màn hình)** và **Hiện lại Taskbar gốc**.
-5. **Ghim ứng dụng mới**: Kéo thả file `.exe` hoặc shortcut `.lnk` trực tiếp vào thanh Dock, hoặc chuột phải vào ứng dụng đang mở → **`Ghim lên Dock`**.
+| Tiêu chí | **FloatDock (100% Pure Rust + Win32/COM)** | C++ / Win32 | C# / WPF / WinUI 3 | Tauri / Electron / Python |
+|---|---|---|---|---|
+| **RAM khi chạy nền** | **~4 – 9 MB** (tự cắt working set khi nghỉ) | ~4 – 9 MB | ~45 – 120 MB (.NET CLR) | ~100 – 350 MB (WebView2 / Chromium / VM) |
+| **CPU khi không di chuột** | **0.0%** (COM/WinEvent callback, tắt timer khi đứng yên) | 0.0% | ~0.1 – 0.5% | ~0.5 – 2.0% |
+| **Kích thước file `.exe`** | **~900 KB** (1 file thực thi gốc duy nhất, không cần cài runtime) | ~400 KB (cần VC++ Redist) | Cần .NET Runtime / ~60 MB | ~10 – 120 MB |
+| **Độ an toàn chạy nền 24/7** | **Rất cao** (RAII & Atomic COM ref-count tự giải phóng 100% tài nguyên) | Dễ rò rỉ handle/COM nếu sơ sót | Phụ thuộc GC | Nặng RAM theo thời gian |
+
+---
+
+## 3. Hướng dẫn sử dụng & nâng cấp nhanh
+
+1. **Cài đặt cố định vào hệ thống**:
+   - Mở `floatdock.exe` → chuột phải lên Dock hoặc icon khay hệ thống → chọn **`Cài đặt cố định vào hệ thống (Khuyên dùng)`** (hoặc chạy `floatdock.exe --install`).
+2. **Thao tác nhanh trên nút Âm thanh & Hệ thống**:
+   - **Nút Âm thanh**: Cuộn chuột để tăng/giảm âm lượng • Chuột giữa để Tắt/Bật tiếng • Chuột trái mở bảng Âm thanh Windows • Chuột phải để **đổi thiết bị Loa / Tai nghe / Bluetooth** & điều khiển nhạc.
+   - **Nút Hệ thống (Pin / CPU • RAM)**: Chuột trái mở Trung tâm điều khiển nhanh (`Win+A`) • Chuột giữa chụp màn hình ngay (`Win+Shift+S`) • Chuột phải xem chi tiết `CPU • RAM • Pin` và mở Clipboard, Đa màn hình, Night Light, Nguồn điện, Task Manager, Khóa máy.
+3. **Tùy biến giao diện & tiện ích**:
+   - Chuột phải lên thanh Dock → **`Giao diện & Hiệu ứng`** để đổi Dark/Light Glass hoặc bật/tắt **Hiệu ứng nổi & phát sáng khúc thanh Dock khi rê chuột**.
+   - Vào **`Độ trong suốt nền Dock`** để chỉnh từ `0%` (chỉ nổi icon) đến `100%`, hoặc vào **`Tiện ích & Tác vụ nhanh`** để bật/tắt từng nút tiện ích.
 
 ---
 
@@ -66,6 +57,7 @@
 {
   "theme": "auto",
   "background_opacity": 75,
+  "hover_pill_bulge": true,
   "auto_hide": "smart",
   "taskbar_mode": "coexist",
   "monitor_index": null,
@@ -85,6 +77,9 @@
   "show_start_button": true,
   "show_wifi_button": true,
   "show_bluetooth_button": true,
+  "show_volume_button": true,
+  "show_system_utility_button": true,
+  "show_screenshot_button": false,
   "show_taskbar_toggle_button": true,
   "show_weather_widget": true,
   "show_clock_widget": true,
@@ -96,21 +91,16 @@
 }
 ```
 
-- `background_opacity`: `0` đến `100` (mặc định `75` kính mờ chuẩn macOS; `0` là nền trong suốt hoàn toàn chỉ hiện icon nổi; `100` là nền đặc hoàn toàn).
-- `monitor_index`: `null` (mặc định: màn hình chính), hoặc `0`, `1`... để cố định sang một màn hình cụ thể.
-- `show_window_previews` / `preview_hover_delay_ms`: bật/tắt xem trước cửa sổ trực tiếp và thời gian giữ chuột (ms, mặc định `420`).
-- `weather_location`: `"auto"` (tự định vị), tên thành phố (ví dụ `"Hanoi"`, `"Ho Chi Minh"`), hoặc tọa độ `"21.0285,105.8542"`.
-- `weather_unit`: `"celsius"` hoặc `"fahrenheit"`.
-
 ---
 
-## 5. Biên dịch từ mã nguồn
+## 5. Biên dịch từ mã nguồn Rust
 
 ```bash
-# Chạy unit test & dựng ảnh xem trước
+# Chạy kiểm thử đơn vị & kết xuất ảnh xem trước
 cargo test
 cargo run --example render_preview
 
-# Cross-compile sang Windows 64-bit GUI executable
+# Biên dịch bản phát hành Windows 64-bit GUI (.exe độc lập)
 cargo build --release --target x86_64-pc-windows-gnu
 ```
+

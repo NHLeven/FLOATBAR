@@ -155,37 +155,44 @@ pub fn render_dock_frame(
     pixels[..expected].fill(0);
 
     let dpi = dpi_scale.max(0.5);
-    if layout.pill_rect.y - 24.0 * dpi >= height as f32 {
+    let max_lift = layout.hover_bulge_px.max(0.0);
+    if layout.pill_rect.y - max_lift - 24.0 * dpi >= height as f32 {
         return;
     }
 
     if palette.background_opacity == 0 {
-        // 100% visually transparent dock background: write alpha=1 (0.39%) inside pill_rect
+        // 100% visually transparent dock background: write alpha=1 (0.39%) inside lifted pill
         // so Win32 ULW_ALPHA preserves seamless mouse hover & right-click hit-testing across
         // gaps between icons while remaining invisible to the eye and click-through outside.
-        draw_invisible_pill_hit_layer(pixels, width, height, layout.pill_rect, layout.corner_radius);
+        draw_invisible_pill_hit_layer(pixels, width, height, layout);
     } else {
-        // 1. Pill analytical drop shadow
+        // 1. Pill analytical drop shadow (arches smoothly with hover bulge)
         draw_pill_shadow(
             pixels,
             width,
             height,
-            layout.pill_rect,
-            layout.corner_radius,
+            layout,
             palette.pill_shadow_alpha,
             dpi,
         );
 
-        // 2. Frosted glass pill body
-        draw_glass_pill(
-            pixels,
-            width,
-            height,
-            layout.pill_rect,
-            layout.corner_radius,
-            palette,
-            dpi,
-        );
+        // 2. Frosted glass pill body with liquid-glass hover bulge & spotlight glow
+        draw_glass_pill(pixels, width, height, layout, palette, dpi);
+    }
+
+    // 2b. Illuminated glass cushion pedestal directly behind the hovered app slot
+    if layout.hover_intensity > 0.015 {
+        if let Some(slot_rect) = layout.hover_slot_rect {
+            draw_hovered_slot_pedestal(
+                pixels,
+                width,
+                height,
+                slot_rect,
+                layout.hover_intensity,
+                palette,
+                dpi,
+            );
+        }
     }
 
     // 3. Separators & Icons
@@ -229,20 +236,30 @@ fn draw_invisible_pill_hit_layer(
     pixels: &mut [u32],
     width: u32,
     height: u32,
-    pill: RectF,
-    radius: f32,
+    layout: &ComputedLayout,
 ) {
+    let pill = layout.pill_rect;
+    let max_lift = layout.hover_bulge_px.max(0.0);
     let x0 = pill.x.floor().max(0.0) as u32;
-    let y0 = pill.y.floor().max(0.0) as u32;
+    let y0 = (pill.y - max_lift).floor().max(0.0) as u32;
     let x1 = pill.right().ceil().min(width as f32) as u32;
     let y1 = pill.bottom().ceil().min(height as f32) as u32;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let lifts: Vec<f32> = (x0..x1)
+        .map(|x| layout.pill_top_lift_at(x as f32 + 0.5))
+        .collect();
 
     for y in y0..y1 {
         let fy = y as f32 + 0.5;
         let row = (y * width) as usize;
-        for x in x0..x1 {
+        for (i, x) in (x0..x1).enumerate() {
             let fx = x as f32 + 0.5;
-            if sd_rounded_box(fx, fy, pill, radius) <= 0.5 {
+            let lift = lifts[i];
+            let local_pill = RectF::new(pill.x, pill.y - lift, pill.w, pill.h + lift);
+            if sd_rounded_box(fx, fy, local_pill, layout.corner_radius) <= 0.5 {
                 pixels[row + x as usize] = 0x0100_0000;
             }
         }
@@ -253,29 +270,44 @@ fn draw_pill_shadow(
     pixels: &mut [u32],
     width: u32,
     height: u32,
-    pill: RectF,
-    radius: f32,
+    layout: &ComputedLayout,
     max_alpha: f32,
     dpi: f32,
 ) {
-    let shadow_rect = RectF::new(
+    let pill = layout.pill_rect;
+    let max_lift = layout.hover_bulge_px.max(0.0);
+    let base_shadow = RectF::new(
         pill.x + 2.0 * dpi,
         pill.y + 5.5 * dpi,
         (pill.w - 4.0 * dpi).max(8.0),
         pill.h,
     );
     let blur = 18.0 * dpi;
-    let x0 = (shadow_rect.x - blur).floor().max(0.0) as u32;
-    let y0 = (shadow_rect.y - blur * 0.5).floor().max(0.0) as u32;
-    let x1 = (shadow_rect.right() + blur).ceil().min(width as f32) as u32;
-    let y1 = (shadow_rect.bottom() + blur).ceil().min(height as f32) as u32;
+    let x0 = (base_shadow.x - blur).floor().max(0.0) as u32;
+    let y0 = (base_shadow.y - max_lift - blur * 0.5).floor().max(0.0) as u32;
+    let x1 = (base_shadow.right() + blur).ceil().min(width as f32) as u32;
+    let y1 = (base_shadow.bottom() + blur).ceil().min(height as f32) as u32;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let lifts: Vec<f32> = (x0..x1)
+        .map(|x| layout.pill_top_lift_at(x as f32 + 0.5))
+        .collect();
 
     for y in y0..y1 {
         let fy = y as f32 + 0.5;
         let row = (y * width) as usize;
-        for x in x0..x1 {
+        for (i, x) in (x0..x1).enumerate() {
             let fx = x as f32 + 0.5;
-            let sdf = sd_rounded_box(fx, fy, shadow_rect, radius);
+            let lift = lifts[i];
+            let shadow_rect = RectF::new(
+                base_shadow.x,
+                base_shadow.y - lift,
+                base_shadow.w,
+                base_shadow.h + lift,
+            );
+            let sdf = sd_rounded_box(fx, fy, shadow_rect, layout.corner_radius);
             if sdf >= blur {
                 continue;
             }
@@ -283,7 +315,6 @@ fn draw_pill_shadow(
             let alpha_f = (1.0 - norm).powf(2.35) * max_alpha;
             let a = (alpha_f * 255.0).round().clamp(0.0, 255.0) as u8;
             if a > 0 {
-                // Dark cool slate shadow (premultiplied: 0,0,0,a)
                 let src = (a as u32) << 24;
                 pixels[row + x as usize] = blend_over_premul(pixels[row + x as usize], src);
             }
@@ -295,41 +326,72 @@ fn draw_glass_pill(
     pixels: &mut [u32],
     width: u32,
     height: u32,
-    pill: RectF,
-    radius: f32,
+    layout: &ComputedLayout,
     palette: &ThemePalette,
     dpi: f32,
 ) {
+    let pill = layout.pill_rect;
+    let radius = layout.corner_radius;
+    let max_lift = layout.hover_bulge_px.max(0.0);
     let pad = 2.0 * dpi;
     let x0 = (pill.x - pad).floor().max(0.0) as u32;
-    let y0 = (pill.y - pad).floor().max(0.0) as u32;
+    let y0 = (pill.y - max_lift - pad).floor().max(0.0) as u32;
     let x1 = (pill.right() + pad).ceil().min(width as f32) as u32;
     let y1 = (pill.bottom() + pad).ceil().min(height as f32) as u32;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
 
     let (tr, tg, tb, ta) = palette.pill_top_rgba;
     let (br, bg, bb, ba) = palette.pill_bot_rgba;
     let (ir, ig, ib, ia) = palette.pill_inner_rim_rgba;
     let (or, og, ob, oa) = palette.pill_outer_border_rgba;
 
-    let rim_thickness = 1.25 * dpi;
+    let rim_thickness = 1.35 * dpi;
     let outer_thickness = 0.9 * dpi;
+    let sigma_spot = (layout.hover_sigma_px * 0.92).max(16.0);
+
+    // Precompute 1D contour lift & horizontal spotlight intensity per X column
+    let col_count = (x1 - x0) as usize;
+    let mut lifts = Vec::with_capacity(col_count);
+    let mut spots = Vec::with_capacity(col_count);
+    for x in x0..x1 {
+        let fx = x as f32 + 0.5;
+        lifts.push(layout.pill_top_lift_at(fx));
+        let sp = if let Some(hx) = layout.hover_focus_x {
+            let dx = (fx - hx) / sigma_spot;
+            if dx.abs() < 2.8 {
+                (-0.5 * dx * dx).exp() * layout.hover_intensity.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        spots.push(sp);
+    }
 
     for y in y0..y1 {
         let fy = y as f32 + 0.5;
-        let ty = ((fy - pill.y) / pill.h).clamp(0.0, 1.0);
         let row = (y * width) as usize;
 
-        let base_r = lerp_f32(tr as f32, br as f32, ty);
-        let base_g = lerp_f32(tg as f32, bg as f32, ty);
-        let base_b = lerp_f32(tb as f32, bb as f32, ty);
-        let base_a = lerp_f32(ta as f32, ba as f32, ty);
-
-        // Subtle glass top highlight sheen
-        let sheen = (1.0 - ty * 2.4).max(0.0) * if palette.is_dark { 18.0 } else { 12.0 };
-
-        for x in x0..x1 {
+        for (i, x) in (x0..x1).enumerate() {
             let fx = x as f32 + 0.5;
-            let sdf = sd_rounded_box(fx, fy, pill, radius);
+            let lift = lifts[i];
+            let spot = spots[i];
+            let local_pill = RectF::new(pill.x, pill.y - lift, pill.w, pill.h + lift);
+            let sdf = sd_rounded_box(fx, fy, local_pill, radius);
+            if sdf > outer_thickness + 1.0 {
+                continue;
+            }
+
+            let ty = ((fy - local_pill.y) / local_pill.h.max(1.0)).clamp(0.0, 1.0);
+            let base_r = lerp_f32(tr as f32, br as f32, ty);
+            let base_g = lerp_f32(tg as f32, bg as f32, ty);
+            let base_b = lerp_f32(tb as f32, bb as f32, ty);
+            let mut base_a = lerp_f32(ta as f32, ba as f32, ty);
+
+            let sheen = (1.0 - ty * 2.4).max(0.0) * if palette.is_dark { 18.0 } else { 12.0 };
             let fill_cov = smooth_cov(sdf);
 
             let mut out_px = pixels[row + x as usize];
@@ -338,13 +400,33 @@ fn draw_glass_pill(
                 let mut r = (base_r + sheen).min(255.0);
                 let mut g = (base_g + sheen).min(255.0);
                 let mut b = (base_b + sheen + 2.0).min(255.0);
+
+                // Radial liquid-glass spotlight glow on the hovered app section
+                if spot > 0.005 {
+                    let vert_glow = (1.0 - ty * 0.65).clamp(0.25, 1.0);
+                    let glow = spot * vert_glow;
+                    if palette.is_dark {
+                        r = (r + 30.0 * glow).min(255.0);
+                        g = (g + 42.0 * glow).min(255.0);
+                        b = (b + 62.0 * glow).min(255.0);
+                        base_a = (base_a + 22.0 * spot).min(255.0);
+                    } else {
+                        r = (r + 18.0 * glow).min(255.0);
+                        g = (g + 22.0 * glow).min(255.0);
+                        b = (b + 30.0 * glow).min(255.0);
+                        base_a = (base_a + 18.0 * spot).min(255.0);
+                    }
+                }
+
                 let a = (base_a * fill_cov).round().clamp(0.0, 255.0) as u8;
 
-                // Inner specular highlight rim (brightest at top edge)
+                // Inner specular highlight rim (gleams brighter along the raised wave crest)
                 if sdf > -rim_thickness {
                     let rim_band = (1.0 - (-sdf).max(0.0) / rim_thickness).clamp(0.0, 1.0);
                     let top_bias = (1.0 - ty * 0.72).clamp(0.22, 1.0);
-                    let rim_alpha = (ia as f32 / 255.0) * rim_band * top_bias;
+                    let crest_boost = 1.0 + spot * if palette.is_dark { 1.35 } else { 0.65 };
+                    let rim_alpha =
+                        ((ia as f32 / 255.0) * rim_band * top_bias * crest_boost).clamp(0.0, 0.92);
                     r = lerp_f32(r, ir as f32, rim_alpha);
                     g = lerp_f32(g, ig as f32, rim_alpha);
                     b = lerp_f32(b, ib as f32, rim_alpha);
@@ -370,6 +452,75 @@ fn draw_glass_pill(
             }
 
             pixels[row + x as usize] = out_px;
+        }
+    }
+}
+
+fn draw_hovered_slot_pedestal(
+    pixels: &mut [u32],
+    width: u32,
+    height: u32,
+    slot: RectF,
+    intensity: f32,
+    palette: &ThemePalette,
+    dpi: f32,
+) {
+    let radius = (13.0 * dpi).min(slot.w * 0.34).min(slot.h * 0.34);
+    let pad = 2.0 * dpi;
+    let x0 = (slot.x - pad).floor().max(0.0) as u32;
+    let y0 = (slot.y - pad).floor().max(0.0) as u32;
+    let x1 = (slot.right() + pad).ceil().min(width as f32) as u32;
+    let y1 = (slot.bottom() + pad).ceil().min(height as f32) as u32;
+
+    let k = intensity.clamp(0.0, 1.0);
+    let (fill_top, fill_bot, rim_rgba) = if palette.is_dark {
+        ((130.0, 175.0, 255.0, 44.0 * k), (80.0, 115.0, 195.0, 22.0 * k), (210, 232, 255, (92.0 * k) as u8))
+    } else {
+        ((255.0, 255.0, 255.0, 96.0 * k), (210.0, 226.0, 252.0, 56.0 * k), (95, 138, 220, (78.0 * k) as u8))
+    };
+    let rim_w = 1.1 * dpi;
+
+    for y in y0..y1 {
+        let fy = y as f32 + 0.5;
+        let ty = ((fy - slot.y) / slot.h.max(1.0)).clamp(0.0, 1.0);
+        let row = (y * width) as usize;
+
+        let r_base = lerp_f32(fill_top.0, fill_bot.0, ty);
+        let g_base = lerp_f32(fill_top.1, fill_bot.1, ty);
+        let b_base = lerp_f32(fill_top.2, fill_bot.2, ty);
+        let a_base = lerp_f32(fill_top.3, fill_bot.3, ty);
+
+        for x in x0..x1 {
+            let fx = x as f32 + 0.5;
+            let sdf = sd_rounded_box(fx, fy, slot, radius);
+            let cov = smooth_cov(sdf);
+            if cov <= 0.0 {
+                continue;
+            }
+            let mut out = pixels[row + x as usize];
+            let a = (a_base * cov).round().clamp(0.0, 255.0) as u8;
+            if a > 0 {
+                out = blend_over_premul(
+                    out,
+                    premul_bgra(
+                        r_base.round() as u8,
+                        g_base.round() as u8,
+                        b_base.round() as u8,
+                        a,
+                    ),
+                );
+            }
+            if sdf > -rim_w {
+                let rb = (1.0 - (-sdf).max(0.0) / rim_w).clamp(0.0, 1.0) * (1.0 - ty * 0.55);
+                let ra = (rim_rgba.3 as f32 * rb * cov).round().clamp(0.0, 255.0) as u8;
+                if ra > 0 {
+                    out = blend_over_premul(
+                        out,
+                        premul_bgra(rim_rgba.0, rim_rgba.1, rim_rgba.2, ra),
+                    );
+                }
+            }
+            pixels[row + x as usize] = out;
         }
     }
 }

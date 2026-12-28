@@ -5,16 +5,27 @@ use crate::config::{
 use crate::layout::{ComputedLayout, DockAnimator, RectF};
 use crate::model::{
     canonical_app_key, merge_dock_items, normalize_app_key, pinned_app_key,
-    stabilize_running_groups, DockItem, DockItemKind, IconImage, MergeOptions, UtilIconSet,
+    stabilize_running_groups, AudioSnapshot, AudioVolumeLevel, DockItem, DockItemKind, IconImage,
+    MergeOptions, SystemSnapshot, UtilIconSet,
 };
 use crate::renderer::{render_dock_frame, ThemePalette};
 use crate::weather::{ClockSnapshot, WeatherCondition, WeatherInfo, WeatherUnit};
+use crate::win32::audio::{
+    adjust_master_volume_delta, enumerate_audio_output_devices, media_next_track,
+    media_play_pause, media_prev_track, open_volume_flyout, open_volume_mixer,
+    query_audio_snapshot, set_default_audio_output_device, set_master_volume_pct,
+    toggle_master_mute, AudioEndpointWatcher, AudioOutputDevice, WM_APP_AUDIO_CHANGED,
+};
 use crate::win32::dpi::{enable_per_monitor_v2_dpi, select_monitor, MonitorInfo};
 use crate::win32::icons::{load_recycle_bin_icon, save_pinned_icon_to_disk, IconCache};
 use crate::win32::preview::PreviewPopup;
 use crate::win32::startup::{
     install_self_and_relaunch, is_running_from_canonical_install, is_startup_enabled,
     set_startup_enabled, sync_startup_path_if_enabled,
+};
+use crate::win32::system::{
+    open_clipboard_history, open_display_settings, open_night_light_settings, open_power_settings,
+    open_project_display, open_screen_snip, open_storage_settings, SystemTelemetryTracker,
 };
 use crate::win32::taskbar::{
     apply_taskbar_mode, enforce_hidden_taskbar_if_needed, install_panic_restore_hook,
@@ -23,26 +34,34 @@ use crate::win32::taskbar::{
 use crate::win32::text::GdiPlusText;
 use crate::win32::tray::{
     show_app_context_menu, show_bluetooth_context_menu, show_clock_context_menu,
-    show_main_dock_menu, show_recycle_bin_context_menu, show_start_context_menu,
-    show_taskbar_toggle_context_menu, show_utility_open_menu, show_weather_context_menu,
-    show_wifi_context_menu, TrayManager, CMD_AUTOHIDE_ALWAYS, CMD_AUTOHIDE_NEVER,
-    CMD_AUTOHIDE_SMART, CMD_BT_CAST, CMD_BT_QUICK_SETTINGS, CMD_BT_SETTINGS, CMD_BT_SOUND,
-    CMD_BT_WIFI, CMD_CLOCK_CALENDAR, CMD_CLOCK_SETTINGS, CMD_EXIT, CMD_INSTALL_CANONICAL,
-    CMD_ITEM_ACTIVATE_OR_LAUNCH, CMD_ITEM_CLOSE_WINDOWS, CMD_ITEM_FOCUS_WINDOW_BASE,
-    CMD_ITEM_NEW_WINDOW, CMD_ITEM_TOGGLE_PIN, CMD_MONITOR_AUTO, CMD_MONITOR_BASE,
-    CMD_OPACITY_0, CMD_OPACITY_100, CMD_OPACITY_20, CMD_OPACITY_40, CMD_OPACITY_60,
-    CMD_OPACITY_75, CMD_OPACITY_90, CMD_OPACITY_DEC_10, CMD_OPACITY_INC_10, CMD_OPEN_CONFIG,
-    CMD_OPEN_WIN_TASKBAR_SETTINGS, CMD_REFRESH_WEATHER, CMD_RELOAD_CONFIG, CMD_START_LOCK,
-    CMD_START_OPEN, CMD_START_QUICK_SETTINGS, CMD_START_TASKMGR, CMD_START_WIN_SETTINGS,
-    CMD_TASKBAR_COEXIST, CMD_TASKBAR_HIDE, CMD_TASKBAR_HIDE_ALL, CMD_TASKBAR_RECLAIM_AREA,
-    CMD_TB_OPEN_SETTINGS, CMD_TB_TOGGLE_ALL_MON, CMD_TB_TOGGLE_NOW, CMD_THEME_AUTO,
-    CMD_THEME_DARK, CMD_THEME_LIGHT, CMD_TOGGLE_BLUETOOTH_BTN, CMD_TOGGLE_CLOCK_WIDGET,
-    CMD_TOGGLE_DESKTOP_BTN, CMD_TOGGLE_RECYCLE_BIN, CMD_TOGGLE_STARTUP, CMD_TOGGLE_START_BTN,
-    CMD_TOGGLE_TASKBAR_BTN, CMD_TOGGLE_WEATHER_WIDGET, CMD_TOGGLE_WIFI_BTN,
-    CMD_TOGGLE_WINDOW_PREVIEWS, CMD_TRASH_EMPTY, CMD_TRASH_HIDE_ICON, CMD_TRASH_OPEN,
-    CMD_WEATHER_OPEN_APP, CMD_WEATHER_REFRESH_NOW, CMD_WEATHER_UNIT_C, CMD_WEATHER_UNIT_F,
-    CMD_WIFI_FLYOUT, CMD_WIFI_HIDE_ICON, CMD_WIFI_NETWORK_SETTINGS, CMD_WIFI_QUICK_SETTINGS,
-    CMD_WIFI_SETTINGS, WM_APP_TRAY,
+    show_main_dock_menu, show_recycle_bin_context_menu, show_screenshot_context_menu,
+    show_start_context_menu, show_system_utility_context_menu, show_taskbar_toggle_context_menu,
+    show_utility_open_menu, show_volume_context_menu, show_weather_context_menu,
+    show_wifi_context_menu, TrayManager, CMD_AUDIO_DEVICE_BASE, CMD_AUTOHIDE_ALWAYS,
+    CMD_AUTOHIDE_NEVER, CMD_AUTOHIDE_SMART, CMD_BT_CAST, CMD_BT_QUICK_SETTINGS, CMD_BT_SETTINGS,
+    CMD_BT_SOUND, CMD_BT_WIFI, CMD_CLOCK_CALENDAR, CMD_CLOCK_SETTINGS, CMD_EXIT,
+    CMD_INSTALL_CANONICAL, CMD_ITEM_ACTIVATE_OR_LAUNCH, CMD_ITEM_CLOSE_WINDOWS,
+    CMD_ITEM_FOCUS_WINDOW_BASE, CMD_ITEM_NEW_WINDOW, CMD_ITEM_TOGGLE_PIN, CMD_MONITOR_AUTO,
+    CMD_MONITOR_BASE, CMD_OPACITY_0, CMD_OPACITY_100, CMD_OPACITY_20, CMD_OPACITY_40,
+    CMD_OPACITY_60, CMD_OPACITY_75, CMD_OPACITY_90, CMD_OPACITY_DEC_10, CMD_OPACITY_INC_10,
+    CMD_OPEN_CONFIG, CMD_OPEN_WIN_TASKBAR_SETTINGS, CMD_REFRESH_WEATHER, CMD_RELOAD_CONFIG,
+    CMD_SHOT_CLIPBOARD, CMD_SHOT_HIDE_ICON, CMD_SHOT_SNIP, CMD_START_LOCK, CMD_START_OPEN,
+    CMD_START_QUICK_SETTINGS, CMD_START_TASKMGR, CMD_START_WIN_SETTINGS, CMD_SYS_CLIPBOARD,
+    CMD_SYS_DISPLAY_SETTINGS, CMD_SYS_HIDE_ICON, CMD_SYS_LOCK, CMD_SYS_NIGHT_LIGHT,
+    CMD_SYS_POWER_SETTINGS, CMD_SYS_PROJECT, CMD_SYS_QUICK_SETTINGS, CMD_SYS_SNIP,
+    CMD_SYS_STORAGE_SETTINGS, CMD_SYS_TASKMGR, CMD_TASKBAR_COEXIST, CMD_TASKBAR_HIDE,
+    CMD_TASKBAR_HIDE_ALL, CMD_TASKBAR_RECLAIM_AREA, CMD_TB_OPEN_SETTINGS, CMD_TB_TOGGLE_ALL_MON,
+    CMD_TB_TOGGLE_NOW, CMD_THEME_AUTO, CMD_THEME_DARK, CMD_THEME_LIGHT, CMD_TOGGLE_BLUETOOTH_BTN,
+    CMD_TOGGLE_CLOCK_WIDGET, CMD_TOGGLE_DESKTOP_BTN, CMD_TOGGLE_HOVER_BULGE,
+    CMD_TOGGLE_RECYCLE_BIN, CMD_TOGGLE_SCREENSHOT_BTN, CMD_TOGGLE_STARTUP, CMD_TOGGLE_START_BTN,
+    CMD_TOGGLE_SYSTEM_BTN, CMD_TOGGLE_TASKBAR_BTN, CMD_TOGGLE_VOLUME_BTN,
+    CMD_TOGGLE_WEATHER_WIDGET, CMD_TOGGLE_WIFI_BTN, CMD_TOGGLE_WINDOW_PREVIEWS, CMD_TRASH_EMPTY,
+    CMD_TRASH_HIDE_ICON, CMD_TRASH_OPEN, CMD_VOL_DEC_10, CMD_VOL_FLYOUT, CMD_VOL_HIDE_ICON,
+    CMD_VOL_INC_10, CMD_VOL_MEDIA_NEXT, CMD_VOL_MEDIA_PLAY_PAUSE, CMD_VOL_MEDIA_PREV,
+    CMD_VOL_MIXER, CMD_VOL_MUTE_TOGGLE, CMD_VOL_SETTINGS, CMD_VOL_SET_100, CMD_VOL_SET_25,
+    CMD_VOL_SET_50, CMD_VOL_SET_75, CMD_WEATHER_OPEN_APP, CMD_WEATHER_REFRESH_NOW,
+    CMD_WEATHER_UNIT_C, CMD_WEATHER_UNIT_F, CMD_WIFI_FLYOUT, CMD_WIFI_HIDE_ICON,
+    CMD_WIFI_NETWORK_SETTINGS, CMD_WIFI_QUICK_SETTINGS, CMD_WIFI_SETTINGS, WM_APP_TRAY,
 };
 use crate::win32::weather::{
     query_local_clock, spawn_weather_refresh, WM_APP_WEATHER_UPDATED,
@@ -94,10 +113,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowPos, TranslateMessage, UpdateLayeredWindow, CREATESTRUCTW,
     GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOACTIVATE,
     SWP_SHOWWINDOW, ULW_ALPHA, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_VISIBLE,
+    WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_POWERBROADCAST,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 const TIMER_ANIMATION: usize = 1;
@@ -286,6 +305,13 @@ struct DockApp {
     running_order: Vec<String>,
     window_orders: HashMap<String, Vec<isize>>,
     util_icons: UtilIconSet,
+    audio_snapshot: AudioSnapshot,
+    volume_icon_cache: (AudioVolumeLevel, Arc<IconImage>),
+    last_audio_menu_devices: Vec<AudioOutputDevice>,
+    system_tracker: SystemTelemetryTracker,
+    system_snapshot: SystemSnapshot,
+    system_icon_cache: ((bool, bool, u8), Arc<IconImage>),
+    clock_tick_counter: u32,
     weather_shared: Arc<Mutex<WeatherInfo>>,
     weather_snapshot: WeatherInfo,
     weather_icon_cache: (WeatherCondition, Arc<IconImage>),
@@ -305,6 +331,7 @@ struct DockApp {
     taskbar_created_msg: u32,
     tray: Option<TrayManager>,
     _watcher: Option<WinEventWatcher>,
+    _audio_watcher: Option<AudioEndpointWatcher>,
     text: GdiPlusText,
 }
 
@@ -326,6 +353,31 @@ impl DockApp {
 
         let mut util_icons = UtilIconSet::default();
         util_icons.trash = load_recycle_bin_icon();
+
+        let audio_snapshot = query_audio_snapshot();
+        let audio_lvl = audio_snapshot.level();
+        let volume_icon_cache = (
+            audio_lvl,
+            Arc::new(IconImage::volume_tile_icon(64, audio_lvl)),
+        );
+
+        let mut system_tracker = SystemTelemetryTracker::new();
+        let system_snapshot = system_tracker.sample();
+        let sys_pct = system_snapshot.primary_pct();
+        let sys_bucket = (
+            system_snapshot.has_battery,
+            system_snapshot.is_charging,
+            sys_pct / 5,
+        );
+        let system_icon_cache = (
+            sys_bucket,
+            Arc::new(IconImage::system_utility_tile_icon(
+                64,
+                system_snapshot.has_battery,
+                system_snapshot.is_charging,
+                sys_pct,
+            )),
+        );
 
         let weather_snapshot = WeatherInfo::loading();
         let weather_icon_cache = (
@@ -352,6 +404,13 @@ impl DockApp {
             running_order: Vec::new(),
             window_orders: HashMap::new(),
             util_icons,
+            audio_snapshot,
+            volume_icon_cache,
+            last_audio_menu_devices: Vec::new(),
+            system_tracker,
+            system_snapshot,
+            system_icon_cache,
+            clock_tick_counter: 0,
             weather_shared,
             weather_snapshot,
             weather_icon_cache,
@@ -371,10 +430,105 @@ impl DockApp {
             taskbar_created_msg,
             tray: None,
             _watcher: None,
+            _audio_watcher: None,
             text,
         };
         app.reload_pinned_icons();
         app
+    }
+
+    fn ensure_volume_icon(&mut self) -> Arc<IconImage> {
+        let lvl = self.audio_snapshot.level();
+        if self.volume_icon_cache.0 != lvl {
+            self.volume_icon_cache = (lvl, Arc::new(IconImage::volume_tile_icon(64, lvl)));
+        }
+        self.volume_icon_cache.1.clone()
+    }
+
+    fn ensure_system_icon(&mut self) -> Arc<IconImage> {
+        let pct = self.system_snapshot.primary_pct();
+        let key = (
+            self.system_snapshot.has_battery,
+            self.system_snapshot.is_charging,
+            pct / 5,
+        );
+        if self.system_icon_cache.0 != key {
+            self.system_icon_cache = (
+                key,
+                Arc::new(IconImage::system_utility_tile_icon(
+                    64,
+                    self.system_snapshot.has_battery,
+                    self.system_snapshot.is_charging,
+                    pct,
+                )),
+            );
+        }
+        self.system_icon_cache.1.clone()
+    }
+
+    /// Zero-EnumWindows fast path for real-time audio callbacks and mouse-wheel volume scrolling.
+    fn sync_volume_item_in_place(&mut self) -> bool {
+        let v_icon = self.ensure_volume_icon();
+        let title = self.audio_snapshot.tooltip_text();
+        let short_label = self.audio_snapshot.short_label();
+        let volume_pct = self.audio_snapshot.volume_pct.min(100);
+        let muted = self.audio_snapshot.muted;
+
+        let mut updated = false;
+        for it in &mut self.items {
+            if it.id == "util:volume" {
+                it.title = title;
+                it.icon = Some(v_icon);
+                it.kind = DockItemKind::Volume {
+                    volume_pct,
+                    muted,
+                    short_label,
+                };
+                updated = true;
+                break;
+            }
+        }
+        updated
+    }
+
+    /// Zero-EnumWindows fast path for periodic CPU/RAM/Battery telemetry updates.
+    fn sync_system_item_in_place(&mut self) -> bool {
+        let s_icon = self.ensure_system_icon();
+        let title = self.system_snapshot.tooltip_text();
+        let short_label = self.system_snapshot.short_label();
+        let has_battery = self.system_snapshot.has_battery;
+        let is_charging = self.system_snapshot.is_charging;
+        let pct = self.system_snapshot.primary_pct();
+
+        let mut updated = false;
+        for it in &mut self.items {
+            if it.id == "util:system" {
+                let changed = it.title != title
+                    || !matches!(
+                        &it.kind,
+                        DockItemKind::SystemUtility {
+                            short_label: prev_lbl,
+                            has_battery: prev_bat,
+                            is_charging: prev_chg,
+                            pct: prev_pct,
+                        } if prev_lbl == &short_label
+                            && *prev_bat == has_battery
+                            && *prev_chg == is_charging
+                            && *prev_pct == pct
+                    );
+                it.title = title;
+                it.icon = Some(s_icon);
+                it.kind = DockItemKind::SystemUtility {
+                    short_label,
+                    has_battery,
+                    is_charging,
+                    pct,
+                };
+                updated = changed;
+                break;
+            }
+        }
+        updated
     }
 
     fn compute_window_bounds(
@@ -472,6 +626,8 @@ impl DockApp {
             let _ = save_config(&self.cfg);
         }
 
+        let vol_icon = self.ensure_volume_icon();
+        let sys_icon = self.ensure_system_icon();
         if self.weather_icon_cache.0 != self.weather_snapshot.condition {
             self.weather_icon_cache = (
                 self.weather_snapshot.condition,
@@ -485,6 +641,13 @@ impl DockApp {
             show_start: self.cfg.show_start_button,
             show_wifi: self.cfg.show_wifi_button,
             show_bluetooth: self.cfg.show_bluetooth_button,
+            show_volume: self.cfg.show_volume_button,
+            audio: &self.audio_snapshot,
+            volume_icon: Some(vol_icon),
+            show_system_utility: self.cfg.show_system_utility_button,
+            system: &self.system_snapshot,
+            system_icon: Some(sys_icon),
+            show_screenshot: self.cfg.show_screenshot_button,
             show_taskbar_toggle: self.cfg.show_taskbar_toggle_button,
             windows_taskbar_visible: self.cfg.taskbar_mode == TaskbarMode::Coexist,
             show_weather: self.cfg.show_weather_widget,
@@ -637,6 +800,27 @@ impl DockApp {
                     continue;
                 };
                 match &item.kind {
+                    DockItemKind::Volume { short_label, .. }
+                    | DockItemKind::SystemUtility { short_label, .. } => {
+                        let lbl_rect = RectF::new(
+                            ci.rect.x + ci.rect.w * 0.04,
+                            ci.rect.y + ci.rect.h * 0.50,
+                            ci.rect.w * 0.92,
+                            ci.rect.h * 0.40,
+                        );
+                        let px_sz = (ci.rect.h * 0.235).clamp(8.5, 19.0);
+                        self.text.draw_widget_text(
+                            pixels,
+                            w,
+                            h,
+                            short_label,
+                            lbl_rect,
+                            px_sz,
+                            true,
+                            0xFFFF_FFFF,
+                            165,
+                        );
+                    }
                     DockItemKind::Weather { short_temp, .. } => {
                         let temp_rect = RectF::new(
                             ci.rect.x + ci.rect.w * 0.04,
@@ -1057,6 +1241,17 @@ impl DockApp {
             DockItemKind::Bluetooth => {
                 open_bluetooth_settings();
             }
+            DockItemKind::Volume { .. } => {
+                open_volume_flyout();
+            }
+            DockItemKind::SystemUtility { .. } => {
+                open_quick_settings();
+            }
+            DockItemKind::Screenshot => {
+                self.animator.trigger_bounce(&item.id);
+                open_screen_snip();
+                self.render_and_present();
+            }
             DockItemKind::ToggleTaskbar { .. } => {
                 self.toggle_windows_taskbar();
             }
@@ -1079,6 +1274,77 @@ impl DockApp {
                 self.render_and_present();
             }
             DockItemKind::Separator => {}
+        }
+    }
+
+    fn handle_middle_click(&mut self, x: f32, y: f32) {
+        self.hide_preview_popup();
+        let Some(idx) = self
+            .last_layout
+            .as_ref()
+            .and_then(|l| l.hit_test_icon(x, y))
+        else {
+            return;
+        };
+        let Some(item) = self.items.get(idx).cloned() else {
+            return;
+        };
+        match item.kind {
+            DockItemKind::Volume { .. } => {
+                if let Some(snap) = toggle_master_mute() {
+                    self.audio_snapshot = snap;
+                    if !self.sync_volume_item_in_place() {
+                        self.refresh_items();
+                    }
+                    self.render_and_present();
+                }
+            }
+            DockItemKind::SystemUtility { .. } | DockItemKind::Screenshot => {
+                self.animator.trigger_bounce(&item.id);
+                open_screen_snip();
+                self.render_and_present();
+            }
+            DockItemKind::App {
+                path, args, aumid, ..
+            } => {
+                self.animator.trigger_bounce(&item.id);
+                launch_app_entry(&path, args.as_deref(), aumid.as_deref());
+                self.render_and_present();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_mouse_wheel(&mut self, local_x: f32, local_y: f32, wheel_delta: i16) {
+        if wheel_delta == 0 {
+            return;
+        }
+        let Some(idx) = self
+            .last_layout
+            .as_ref()
+            .and_then(|l| l.hit_test_icon(local_x, local_y))
+        else {
+            return;
+        };
+        let Some(item) = self.items.get(idx) else {
+            return;
+        };
+        if matches!(item.kind, DockItemKind::Volume { .. }) {
+            let scaled = (wheel_delta as i32 * 4) / 120;
+            let step = if scaled != 0 {
+                scaled
+            } else if wheel_delta > 0 {
+                2
+            } else {
+                -2
+            };
+            if let Some(snap) = adjust_master_volume_delta(step) {
+                self.audio_snapshot = snap;
+                if !self.sync_volume_item_in_place() {
+                    self.refresh_items();
+                }
+                self.render_and_present();
+            }
         }
     }
 
@@ -1189,6 +1455,84 @@ impl DockApp {
                 CMD_BT_SOUND => open_sound_settings(),
                 _ => {}
             },
+            DockItemKind::Volume { .. } => {
+                if cmd >= CMD_AUDIO_DEVICE_BASE && cmd < CMD_AUDIO_DEVICE_BASE + 16 {
+                    let idx = (cmd - CMD_AUDIO_DEVICE_BASE) as usize;
+                    if let Some(dev) = self.last_audio_menu_devices.get(idx).cloned() {
+                        if set_default_audio_output_device(&dev.id) {
+                            if let Some(watcher) = self._audio_watcher.as_mut() {
+                                watcher.rebind_default_endpoint();
+                            }
+                            self.audio_snapshot = query_audio_snapshot();
+                            if !self.sync_volume_item_in_place() {
+                                self.refresh_items();
+                            }
+                            self.render_and_present();
+                        }
+                    }
+                    return;
+                }
+                let mut next_snap: Option<AudioSnapshot> = None;
+                match cmd {
+                    CMD_VOL_FLYOUT => open_volume_flyout(),
+                    CMD_VOL_MUTE_TOGGLE => next_snap = toggle_master_mute(),
+                    CMD_VOL_SET_100 => next_snap = set_master_volume_pct(100),
+                    CMD_VOL_SET_75 => next_snap = set_master_volume_pct(75),
+                    CMD_VOL_SET_50 => next_snap = set_master_volume_pct(50),
+                    CMD_VOL_SET_25 => next_snap = set_master_volume_pct(25),
+                    CMD_VOL_INC_10 => next_snap = adjust_master_volume_delta(10),
+                    CMD_VOL_DEC_10 => next_snap = adjust_master_volume_delta(-10),
+                    CMD_VOL_MEDIA_PLAY_PAUSE => media_play_pause(),
+                    CMD_VOL_MEDIA_NEXT => media_next_track(),
+                    CMD_VOL_MEDIA_PREV => media_prev_track(),
+                    CMD_VOL_MIXER => open_volume_mixer(),
+                    CMD_VOL_SETTINGS => open_sound_settings(),
+                    CMD_VOL_HIDE_ICON => {
+                        self.cfg.show_volume_button = false;
+                        let _ = save_config(&self.cfg);
+                        self.refresh_items();
+                        self.render_and_present();
+                    }
+                    _ => {}
+                }
+                if let Some(snap) = next_snap {
+                    self.audio_snapshot = snap;
+                    if !self.sync_volume_item_in_place() {
+                        self.refresh_items();
+                    }
+                    self.render_and_present();
+                }
+            }
+            DockItemKind::SystemUtility { .. } => match cmd {
+                CMD_SYS_SNIP => open_screen_snip(),
+                CMD_SYS_CLIPBOARD => open_clipboard_history(),
+                CMD_SYS_PROJECT => open_project_display(),
+                CMD_SYS_QUICK_SETTINGS => open_quick_settings(),
+                CMD_SYS_DISPLAY_SETTINGS => open_display_settings(),
+                CMD_SYS_NIGHT_LIGHT => open_night_light_settings(),
+                CMD_SYS_POWER_SETTINGS => open_power_settings(),
+                CMD_SYS_STORAGE_SETTINGS => open_storage_settings(),
+                CMD_SYS_TASKMGR => open_task_manager(),
+                CMD_SYS_LOCK => lock_workstation(),
+                CMD_SYS_HIDE_ICON => {
+                    self.cfg.show_system_utility_button = false;
+                    let _ = save_config(&self.cfg);
+                    self.refresh_items();
+                    self.render_and_present();
+                }
+                _ => {}
+            },
+            DockItemKind::Screenshot => match cmd {
+                CMD_SHOT_SNIP => open_screen_snip(),
+                CMD_SHOT_CLIPBOARD => open_clipboard_history(),
+                CMD_SHOT_HIDE_ICON => {
+                    self.cfg.show_screenshot_button = false;
+                    let _ = save_config(&self.cfg);
+                    self.refresh_items();
+                    self.render_and_present();
+                }
+                _ => {}
+            },
             DockItemKind::ToggleTaskbar { .. } => match cmd {
                 CMD_TB_TOGGLE_NOW => self.toggle_windows_taskbar(),
                 CMD_TB_TOGGLE_ALL_MON => {
@@ -1286,6 +1630,10 @@ impl DockApp {
                     cfg_changed = true;
                     need_refresh_items = true;
                 }
+                CMD_TOGGLE_HOVER_BULGE => {
+                    self.cfg.hover_pill_bulge = !self.cfg.hover_pill_bulge;
+                    cfg_changed = true;
+                }
                 CMD_OPACITY_0 | CMD_OPACITY_20 | CMD_OPACITY_40 | CMD_OPACITY_60
                 | CMD_OPACITY_75 | CMD_OPACITY_90 | CMD_OPACITY_100 | CMD_OPACITY_DEC_10
                 | CMD_OPACITY_INC_10 => {
@@ -1332,6 +1680,14 @@ impl DockApp {
                     cfg_changed = true;
                     need_refresh_items = true;
                 }
+                CMD_TOGGLE_VOLUME_BTN => {
+                    self.cfg.show_volume_button = !self.cfg.show_volume_button;
+                    if self.cfg.show_volume_button {
+                        self.audio_snapshot = query_audio_snapshot();
+                    }
+                    cfg_changed = true;
+                    need_refresh_items = true;
+                }
                 CMD_TOGGLE_WIFI_BTN => {
                     self.cfg.show_wifi_button = !self.cfg.show_wifi_button;
                     cfg_changed = true;
@@ -1339,6 +1695,19 @@ impl DockApp {
                 }
                 CMD_TOGGLE_BLUETOOTH_BTN => {
                     self.cfg.show_bluetooth_button = !self.cfg.show_bluetooth_button;
+                    cfg_changed = true;
+                    need_refresh_items = true;
+                }
+                CMD_TOGGLE_SYSTEM_BTN => {
+                    self.cfg.show_system_utility_button = !self.cfg.show_system_utility_button;
+                    if self.cfg.show_system_utility_button {
+                        self.system_snapshot = self.system_tracker.sample();
+                    }
+                    cfg_changed = true;
+                    need_refresh_items = true;
+                }
+                CMD_TOGGLE_SCREENSHOT_BTN => {
+                    self.cfg.show_screenshot_button = !self.cfg.show_screenshot_button;
                     cfg_changed = true;
                     need_refresh_items = true;
                 }
@@ -1413,6 +1782,8 @@ impl DockApp {
                     if !self.cfg.show_window_previews {
                         self.hide_preview_popup();
                     }
+                    self.audio_snapshot = query_audio_snapshot();
+                    self.system_snapshot = self.system_tracker.sample();
                     self.reload_pinned_icons();
                     need_reapply_taskbar = true;
                     need_refresh_items = true;
@@ -1600,6 +1971,22 @@ unsafe extern "system" fn wnd_proc(
             (&mut *app_ptr).handle_left_click(x, y);
             0
         }
+        WM_MBUTTONUP => {
+            let x = lo_i16(lparam) as f32;
+            let y = hi_i16(lparam) as f32;
+            (&mut *app_ptr).handle_middle_click(x, y);
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let sx = lo_i16(lparam);
+            let sy = hi_i16(lparam);
+            let wheel_delta = ((wparam >> 16) & 0xFFFF) as i16;
+            let app = &mut *app_ptr;
+            let lx = (sx - app.win_x) as f32;
+            let ly = (sy - app.win_y) as f32;
+            app.handle_mouse_wheel(lx, ly, wheel_delta);
+            0
+        }
         WM_RBUTTONUP => {
             let x = lo_i16(lparam) as f32;
             let y = hi_i16(lparam) as f32;
@@ -1621,6 +2008,25 @@ unsafe extern "system" fn wnd_proc(
                     } => show_app_context_menu(hwnd, *pinned, window_titles),
                     DockItemKind::Wifi => show_wifi_context_menu(hwnd),
                     DockItemKind::Bluetooth => show_bluetooth_context_menu(hwnd),
+                    DockItemKind::Volume { .. } => {
+                        let (snap, devices) = {
+                            let app = &mut *app_ptr;
+                            app.audio_snapshot = query_audio_snapshot();
+                            let devs = enumerate_audio_output_devices();
+                            app.last_audio_menu_devices = devs.clone();
+                            (app.audio_snapshot.clone(), devs)
+                        };
+                        show_volume_context_menu(hwnd, &snap, &devices)
+                    }
+                    DockItemKind::SystemUtility { .. } => {
+                        let sys_snap = {
+                            let app = &mut *app_ptr;
+                            app.system_snapshot = app.system_tracker.sample();
+                            app.system_snapshot.clone()
+                        };
+                        show_system_utility_context_menu(hwnd, &sys_snap)
+                    }
+                    DockItemKind::Screenshot => show_screenshot_context_menu(hwnd),
                     DockItemKind::ToggleTaskbar {
                         windows_taskbar_visible,
                     } => show_taskbar_toggle_context_menu(
@@ -1652,6 +2058,34 @@ unsafe extern "system" fn wnd_proc(
         WM_APP_REFRESH_WINDOWS => {
             SetTimer(hwnd, TIMER_DEBOUNCE_REFRESH, 65, None);
             0
+        }
+        WM_APP_AUDIO_CHANGED => {
+            let app = &mut *app_ptr;
+            if wparam != 0 {
+                if let Some(watcher) = app._audio_watcher.as_mut() {
+                    watcher.rebind_default_endpoint();
+                }
+            }
+            let next_audio = query_audio_snapshot();
+            if next_audio != app.audio_snapshot {
+                app.audio_snapshot = next_audio;
+                if app.cfg.show_volume_button {
+                    if !app.sync_volume_item_in_place() {
+                        app.refresh_items();
+                    }
+                    app.render_and_present();
+                }
+            }
+            0
+        }
+        WM_POWERBROADCAST => {
+            let app = &mut *app_ptr;
+            app.system_snapshot = app.system_tracker.sample();
+            if app.cfg.show_system_utility_button {
+                let _ = app.sync_system_item_in_place();
+                app.render_and_present();
+            }
+            1
         }
         WM_APP_WEATHER_UPDATED => {
             let app = &mut *app_ptr;
@@ -1691,13 +2125,25 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
                 TIMER_CLOCK => {
+                    app.clock_tick_counter = app.clock_tick_counter.wrapping_add(1);
+                    let mut need_present = false;
                     let next_clock = query_local_clock();
                     if next_clock.minute_key != app.clock_snapshot.minute_key {
                         app.clock_snapshot = next_clock;
                         if app.cfg.show_clock_widget {
                             app.refresh_items();
-                            app.render_and_present();
+                            need_present = true;
                         }
+                    }
+                    // Piggyback lightweight CPU/RAM/Battery sample every 20s (zero extra OS timers)
+                    if app.cfg.show_system_utility_button && (app.clock_tick_counter % 2 == 0) {
+                        app.system_snapshot = app.system_tracker.sample();
+                        if app.sync_system_item_in_place() {
+                            need_present = true;
+                        }
+                    }
+                    if need_present {
+                        app.render_and_present();
                     }
                 }
                 TIMER_WEATHER_INITIAL => {
@@ -1810,7 +2256,7 @@ pub fn run_dock_app(force_replace: bool) -> Result<(), String> {
     enable_per_monitor_v2_dpi();
     unsafe {
         // Required on GUI thread for IShellItemImageFactory, ShellExecuteW on shell:AppsFolder\<AUMID>,
-        // and COM-backed MSI/Store .lnk shortcuts.
+        // Core Audio COM endpoint enumeration, and COM-backed MSI/Store .lnk shortcuts.
         let _ = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
     }
 
@@ -1914,6 +2360,7 @@ pub fn run_dock_app(force_replace: bool) -> Result<(), String> {
             app.preview = Some(PreviewPopup::new(hwnd));
             app.tray = Some(TrayManager::new(hwnd));
             app._watcher = Some(WinEventWatcher::install(hwnd));
+            app._audio_watcher = Some(AudioEndpointWatcher::install(hwnd));
             app.refresh_items();
             app.evaluate_auto_hide();
             app.render_and_present();

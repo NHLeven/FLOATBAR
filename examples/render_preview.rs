@@ -1,7 +1,8 @@
 use floatdock::config::{discover_default_pinned_apps, DockConfig};
 use floatdock::layout::DockAnimator;
 use floatdock::model::{
-    merge_dock_items, DockItemKind, MergeOptions, RunningAppGroup, UtilIconSet,
+    merge_dock_items, AudioSnapshot, DockItemKind, MergeOptions, RunningAppGroup, SystemSnapshot,
+    UtilIconSet,
 };
 use floatdock::renderer::{render_dock_frame, ThemePalette};
 use floatdock::weather::{ClockSnapshot, WeatherInfo, WeatherUnit};
@@ -43,6 +44,7 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
         ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
         '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+        '%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
         '°' => [0b01100, 0b10010, 0b10010, 0b01100, 0b00000, 0b00000, 0b00000],
         ' ' => [0; 7],
         _ => [0b01110, 0b10001, 0b00001, 0b00110, 0b00100, 0b00000, 0b00100],
@@ -105,7 +107,7 @@ fn draw_preview_label(
 }
 
 fn save_preview(path: &str, dark: bool) {
-    let w = 1220u32;
+    let w = 1320u32;
     let h = 240u32;
     let cfg = DockConfig::default();
     let pinned = discover_default_pinned_apps();
@@ -143,6 +145,21 @@ fn save_preview(path: &str, dark: bool) {
     ];
 
     let util_icons = UtilIconSet::default();
+    let audio = AudioSnapshot {
+        volume_pct: 68,
+        muted: false,
+        device_name: "Speakers (Realtek Audio)".to_string(),
+        available: true,
+    };
+    let system = SystemSnapshot {
+        cpu_pct: 12,
+        ram_pct: 42,
+        ram_used_gb: 6.7,
+        ram_total_gb: 16.0,
+        has_battery: dark,
+        battery_pct: 86,
+        is_charging: true,
+    };
     let weather = if dark {
         WeatherInfo::from_wmo_code(24.0, 63, false, "Hanoi".to_string())
     } else {
@@ -153,6 +170,13 @@ fn save_preview(path: &str, dark: bool) {
         show_start: true,
         show_wifi: true,
         show_bluetooth: true,
+        show_volume: true,
+        audio: &audio,
+        volume_icon: None,
+        show_system_utility: true,
+        system: &system,
+        system_icon: None,
+        show_screenshot: false,
         show_taskbar_toggle: true,
         windows_taskbar_visible: !dark,
         show_weather: true,
@@ -245,10 +269,24 @@ fn save_preview(path: &str, dark: bool) {
         }
     }
 
-    // Draw Weather temp & Clock date/time overlays in preview
+    // Draw Volume %, System %, Weather temp & Clock date/time overlays in preview
     for ci in &layout.items {
         if let Some(item) = items.get(ci.index) {
             match &item.kind {
+                DockItemKind::Volume { short_label, .. }
+                | DockItemKind::SystemUtility { short_label, .. } => {
+                    draw_preview_label(
+                        &mut out_rgba,
+                        w,
+                        h,
+                        ci.rect.center_x(),
+                        ci.rect.y + ci.rect.h * 0.72,
+                        short_label,
+                        1,
+                        1,
+                        [255, 255, 255],
+                    );
+                }
                 DockItemKind::Weather { short_temp, .. } => {
                     draw_preview_label(
                         &mut out_rgba,
@@ -326,5 +364,5 @@ fn save_preview(path: &str, dark: bool) {
 fn main() {
     save_preview("preview_dark.png", true);
     save_preview("preview_light.png", false);
-    println!("Generated v0.2.0 preview_dark.png and preview_light.png");
+    println!("Generated v0.4.0 preview_dark.png and preview_light.png");
 }

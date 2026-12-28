@@ -972,7 +972,7 @@ pub fn open_task_manager() {
 }
 
 pub fn lock_workstation() {
-    launch_app("rundll32.exe", Some("user32.dll,LockWorkStation"));
+    crate::win32::system::lock_pc_native();
 }
 
 pub fn open_weather_app() {

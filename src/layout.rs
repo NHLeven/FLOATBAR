@@ -66,9 +66,39 @@ pub struct ComputedLayout {
     pub tooltip: Option<TooltipLayout>,
     pub hide_offset_y: f32,
     pub hover_slot_spacing: f32,
+    pub hovered_index: Option<usize>,
+    pub hover_focus_x: Option<f32>,
+    pub hover_slot_rect: Option<RectF>,
+    pub hover_intensity: f32,
+    pub hover_bulge_px: f32,
+    pub hover_sigma_px: f32,
 }
 
 impl ComputedLayout {
+    /// Returns the smooth upward liquid-glass elevation of the taskbar pill's top edge at `fx`.
+    #[inline]
+    pub fn pill_top_lift_at(&self, fx: f32) -> f32 {
+        let Some(hx) = self.hover_focus_x else {
+            return 0.0;
+        };
+        if self.hover_bulge_px <= 0.05 || self.hover_sigma_px <= 1.0 {
+            return 0.0;
+        }
+        if fx < self.pill_rect.x || fx > self.pill_rect.right() {
+            return 0.0;
+        }
+        let dx = (fx - hx) / self.hover_sigma_px;
+        if dx.abs() >= 2.8 {
+            return 0.0;
+        }
+        let gauss = (-0.5 * dx * dx).exp();
+        // Taper gracefully near outer rounded corners so pill end-caps stay round & clean
+        let edge_pad = (self.corner_radius * 0.65).max(4.0);
+        let left_t = ((fx - self.pill_rect.x) / edge_pad).clamp(0.18, 1.0);
+        let right_t = ((self.pill_rect.right() - fx) / edge_pad).clamp(0.18, 1.0);
+        self.hover_bulge_px * gauss * left_t.min(right_t)
+    }
+
     pub fn hit_test_icon(&self, x: f32, y: f32) -> Option<usize> {
         let pad_x = (self.hover_slot_spacing * 0.45).max(2.0);
         let pill_bottom = self.pill_rect.bottom();
@@ -78,9 +108,9 @@ impl ComputedLayout {
             }
             let hit_rect = RectF::new(
                 item.rect.x - pad_x,
-                item.rect.y - 2.0,
+                item.rect.y - 4.0,
                 item.rect.w + pad_x * 2.0,
-                (pill_bottom - item.rect.y).max(item.rect.h) + 2.0,
+                (pill_bottom - item.rect.y).max(item.rect.h) + 4.0,
             );
             if hit_rect.contains(x, y) {
                 return Some(item.index);
@@ -96,12 +126,11 @@ impl ComputedLayout {
                 && x >= self.pill_rect.x - 24.0
                 && x <= self.pill_rect.right() + 24.0;
         }
-        if self.pill_rect.contains(x, y) {
-            return true;
-        }
-        // Bottom margin directly below the pill keeps hover active seamlessly
-        if x >= self.pill_rect.x && x <= self.pill_rect.right() && y >= self.pill_rect.y && y <= canvas_h {
-            return true;
+        if x >= self.pill_rect.x && x <= self.pill_rect.right() {
+            let lifted_top = self.pill_rect.y - self.pill_top_lift_at(x);
+            if y >= lifted_top && y <= canvas_h {
+                return true;
+            }
         }
         for item in &self.items {
             if !item.is_separator && item.rect.contains(x, y) {
@@ -133,6 +162,10 @@ pub struct DockAnimator {
     cursor_x: f32,
     cursor_y: f32,
     hovered_index: Option<usize>,
+    hover_focus_x: f32,
+    hover_focus_w: f32,
+    hover_focus_initialized: bool,
+    hover_intensity: f32,
     last_hovered_text: String,
     target_hidden: bool,
     hide_progress: f32,
@@ -157,6 +190,10 @@ impl DockAnimator {
             cursor_x: 0.0,
             cursor_y: 0.0,
             hovered_index: None,
+            hover_focus_x: 0.0,
+            hover_focus_w: 46.0,
+            hover_focus_initialized: false,
+            hover_intensity: 0.0,
             last_hovered_text: String::new(),
             target_hidden: false,
             hide_progress: 0.0,
@@ -511,6 +548,70 @@ impl DockAnimator {
         }
         self.hovered_index = new_hovered;
 
+        // 5b. Smooth taskbar pill hover wave bulge & spotlight focus tracking
+        let target_hover_intensity =
+            if cfg.hover_pill_bulge && self.hovered_index.is_some() && !self.target_hidden {
+                1.0
+            } else {
+                0.0
+            };
+        let hover_rate = 1.0 - (-18.0 * dt).exp();
+        self.hover_intensity += (target_hover_intensity - self.hover_intensity) * hover_rate;
+        if (target_hover_intensity - self.hover_intensity).abs() < 0.004 {
+            self.hover_intensity = target_hover_intensity;
+        } else {
+            any_still_moving = true;
+        }
+
+        let mut hovered_scale = 1.0_f32;
+        if let Some(idx) = self.hovered_index {
+            if let Some(ci) = computed_items.get(idx) {
+                hovered_scale = ci.scale;
+                let tx = ci.rect.center_x();
+                let tw = ci.rect.w;
+                if !self.hover_focus_initialized || self.hover_intensity < 0.04 {
+                    self.hover_focus_x = tx;
+                    self.hover_focus_w = tw;
+                    self.hover_focus_initialized = true;
+                } else {
+                    let focus_rate = 1.0 - (-22.0 * dt).exp();
+                    self.hover_focus_x += (tx - self.hover_focus_x) * focus_rate;
+                    self.hover_focus_w += (tw - self.hover_focus_w) * focus_rate;
+                    if (tx - self.hover_focus_x).abs() < 0.2 {
+                        self.hover_focus_x = tx;
+                    } else {
+                        any_still_moving = true;
+                    }
+                }
+            }
+        } else if self.hover_intensity <= 0.004 {
+            self.hover_focus_initialized = false;
+        }
+
+        let hover_sigma_px = (base_icon * 1.12).max(26.0 * dpi);
+        let mag_gain = (hovered_scale - 1.0).max(0.18);
+        let raw_bulge = (base_icon * (0.12 + mag_gain * 0.34)).clamp(5.5 * dpi, 14.5 * dpi);
+        let hover_bulge_px = if cfg.hover_pill_bulge {
+            raw_bulge * self.hover_intensity
+        } else {
+            0.0
+        };
+        let hover_focus_x = if self.hover_intensity > 0.005 && self.hover_focus_initialized {
+            Some(self.hover_focus_x.clamp(pill_rect.x + 6.0, pill_rect.right() - 6.0))
+        } else {
+            None
+        };
+        let hover_slot_rect = hover_focus_x.map(|hx| {
+            let sw = (self.hover_focus_w + spacing * 0.72).max(base_icon);
+            let lift = hover_bulge_px * 0.72;
+            RectF::new(
+                (hx - sw * 0.5).max(pill_rect.x + 3.0 * dpi),
+                pill_rect.y - lift + 2.5 * dpi,
+                sw.min((pill_rect.w - 6.0 * dpi).max(16.0)),
+                (pill_rect.h + lift - 5.0 * dpi).max(16.0),
+            )
+        });
+
         // 6. Floating tooltip layout
         let target_tip_alpha = if self.hovered_index.is_some()
             && cfg.show_tooltips
@@ -564,8 +665,8 @@ impl DockAnimator {
             let top_anchor = if let Some(idx) = self.hovered_index {
                 computed_items
                     .get(idx)
-                    .map(|c| c.rect.y)
-                    .unwrap_or(pill_rect.y)
+                    .map(|c| c.rect.y.min(pill_rect.y - hover_bulge_px))
+                    .unwrap_or(pill_rect.y - hover_bulge_px)
             } else {
                 pill_rect.y - base_icon * 0.25
             };
@@ -592,6 +693,12 @@ impl DockAnimator {
             tooltip,
             hide_offset_y,
             hover_slot_spacing: spacing,
+            hovered_index: self.hovered_index,
+            hover_focus_x,
+            hover_slot_rect,
+            hover_intensity: self.hover_intensity,
+            hover_bulge_px,
+            hover_sigma_px,
         }
     }
 }
@@ -946,5 +1053,37 @@ mod tests {
         assert_eq!(b - t, 100);
         assert_eq!(r - l, 50);
         assert!(l > 10 && r < 190);
+    }
+
+    #[test]
+    fn hover_bulge_elevates_taskbar_pill_at_hovered_app_and_settles_flat() {
+        let items = sample_items(8);
+        let cfg = DockConfig::default();
+        let mut anim = DockAnimator::new();
+
+        let rest = anim.step(0.016, &items, &cfg, 1.0, 1000.0, 180.0);
+        assert_eq!(rest.hover_bulge_px, 0.0);
+
+        let target_cx = rest.items[2].rect.center_x();
+        let target_cy = rest.items[2].rect.center_y();
+        anim.set_cursor(target_cx, target_cy);
+
+        let mut hovered = rest;
+        for _ in 0..45 {
+            hovered = anim.step(0.016, &items, &cfg, 1.0, 1000.0, 180.0);
+        }
+        let hx = hovered.hover_focus_x.expect("hover focus x");
+        let peak_lift = hovered.pill_top_lift_at(hx);
+        let far_lift = hovered.pill_top_lift_at(hovered.items[7].rect.center_x());
+        assert!(peak_lift > 6.0, "expected visible pill bulge > 6px, got {peak_lift}");
+        assert!(far_lift < 0.2, "expected distant section to stay flat, got {far_lift}");
+        assert!(hovered.hit_test_interactive(hx, hovered.pill_rect.y - peak_lift + 1.0, 180.0));
+
+        anim.clear_cursor();
+        for _ in 0..90 {
+            hovered = anim.step(0.016, &items, &cfg, 1.0, 1000.0, 180.0);
+        }
+        assert_eq!(hovered.hover_bulge_px, 0.0);
+        assert!(!anim.is_animating());
     }
 }

@@ -1,8 +1,10 @@
 pub mod app;
+pub mod audio;
 pub mod dpi;
 pub mod icons;
 pub mod preview;
 pub mod startup;
+pub mod system;
 pub mod taskbar;
 pub mod text;
 pub mod tray;
