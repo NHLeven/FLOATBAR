@@ -195,15 +195,52 @@ pub fn render_dock_frame(
         }
     }
 
-    // 3. Separators & Icons
+    // 2c. Subtle glass landing-slot well beneath the active drag position
+    if palette.background_opacity > 0 {
+        if let Some(slot_rect) = layout.drag_drop_slot_rect {
+            draw_drag_drop_slot(pixels, width, height, slot_rect, palette, dpi);
+        }
+    }
+
+    // 3. Separators & non-dragged icons (pass 1)
     for ci in &layout.items {
         if ci.is_separator {
             draw_separator(pixels, width, height, ci.rect, palette.separator_rgba);
             continue;
         }
+        if ci.is_dragged {
+            continue;
+        }
 
         // Subtle ground shadow beneath icon inside the pill
         draw_icon_ground_shadow(pixels, width, height, ci.rect, palette.is_dark, dpi);
+
+        if let Some(icon) = items.get(ci.index).and_then(|it| it.icon.as_ref()) {
+            blit_icon_high_quality(pixels, width, height, icon, ci.rect);
+        }
+
+        if let Some((dx, dy)) = ci.dot_center {
+            draw_running_dot(
+                pixels,
+                width,
+                height,
+                dx,
+                dy,
+                ci.is_active,
+                ci.window_count,
+                palette,
+                dpi,
+            );
+        }
+    }
+
+    // 3b. Dragged icon on top of neighbors with a deeper, wider floating shadow (pass 2)
+    for ci in &layout.items {
+        if ci.is_separator || !ci.is_dragged {
+            continue;
+        }
+
+        draw_dragged_icon_shadow(pixels, width, height, ci.rect, palette.is_dark, dpi);
 
         if let Some(icon) = items.get(ci.index).and_then(|it| it.icon.as_ref()) {
             blit_icon_high_quality(pixels, width, height, icon, ci.rect);
@@ -525,6 +562,39 @@ fn draw_hovered_slot_pedestal(
     }
 }
 
+fn draw_drag_drop_slot(
+    pixels: &mut [u32],
+    width: u32,
+    height: u32,
+    slot: RectF,
+    palette: &ThemePalette,
+    dpi: f32,
+) {
+    let pad = 2.0 * dpi;
+    let well = RectF::new(
+        slot.x + pad,
+        slot.y + pad,
+        (slot.w - pad * 2.0).max(8.0),
+        (slot.h - pad * 2.0).max(8.0),
+    );
+    let radius = (well.w.min(well.h) * 0.22).max(6.0 * dpi);
+    let (fill_rgba, border_rgba) = if palette.is_dark {
+        ((255, 255, 255, 22), (210, 228, 255, 78))
+    } else {
+        ((28, 42, 68, 18), (64, 108, 186, 68))
+    };
+    draw_rounded_rect_fill_border(
+        pixels,
+        width,
+        height,
+        well,
+        radius,
+        fill_rgba,
+        border_rgba,
+        1.15 * dpi,
+    );
+}
+
 fn draw_separator(
     pixels: &mut [u32],
     width: u32,
@@ -574,6 +644,46 @@ fn draw_icon_ground_shadow(
     let y0 = (cy - ry).floor().max(0.0) as u32;
     let x1 = (cx + rx).ceil().min(width as f32) as u32;
     let y1 = (cy + ry).ceil().min(height as f32) as u32;
+
+    for y in y0..y1 {
+        let dy = ((y as f32 + 0.5) - cy) / ry;
+        let row = (y * width) as usize;
+        for x in x0..x1 {
+            let dx = ((x as f32 + 0.5) - cx) / rx;
+            let d2 = dx * dx + dy * dy;
+            if d2 < 1.0 {
+                let falloff = (1.0 - d2).powi(2);
+                let a = (falloff * max_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                if a > 0 {
+                    pixels[row + x as usize] =
+                        blend_over_premul(pixels[row + x as usize], (a as u32) << 24);
+                }
+            }
+        }
+    }
+}
+
+fn draw_dragged_icon_shadow(
+    pixels: &mut [u32],
+    width: u32,
+    height: u32,
+    icon_rect: RectF,
+    is_dark: bool,
+    dpi: f32,
+) {
+    let cx = icon_rect.center_x();
+    let cy = icon_rect.bottom() + 4.5 * dpi;
+    let rx = icon_rect.w * 0.46;
+    let ry = 5.5 * dpi;
+    let max_a = if is_dark { 0.42 } else { 0.28 };
+
+    let x0 = (cx - rx).floor().max(0.0) as u32;
+    let y0 = (cy - ry).floor().max(0.0) as u32;
+    let x1 = (cx + rx).ceil().min(width as f32) as u32;
+    let y1 = (cy + ry).ceil().min(height as f32) as u32;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
 
     for y in y0..y1 {
         let dy = ((y as f32 + 0.5) - cy) / ry;
@@ -1275,6 +1385,104 @@ mod tests {
                 let (r, g, b, a) = unpack_bgra(px);
                 assert_eq!(a, 255);
                 assert!(r <= a && g <= a && b <= a);
+            }
+        }
+    }
+
+    #[test]
+    fn active_drag_preserves_premul_in_all_modes_and_draws_dragged_icon_on_top() {
+        let solid_icon = |r: u8, g: u8, b: u8| {
+            Arc::new(IconImage {
+                width: 16,
+                height: 16,
+                bgra_premul: vec![premul_bgra(r, g, b, 255); 16 * 16],
+            })
+        };
+        let items = vec![
+            DockItem {
+                id: "pin:red".to_string(),
+                title: "Red".to_string(),
+                kind: DockItemKind::App {
+                    key: "red".to_string(),
+                    path: "red.exe".to_string(),
+                    args: None,
+                    aumid: None,
+                    pinned: true,
+                    hwnds: vec![],
+                    window_titles: vec![],
+                    is_active: false,
+                },
+                icon: Some(solid_icon(240, 40, 40)),
+                width_ratio: 1.0,
+            },
+            DockItem {
+                id: "pin:blue".to_string(),
+                title: "Blue".to_string(),
+                kind: DockItemKind::App {
+                    key: "blue".to_string(),
+                    path: "blue.exe".to_string(),
+                    args: None,
+                    aumid: None,
+                    pinned: true,
+                    hwnds: vec![1],
+                    window_titles: vec![],
+                    is_active: true,
+                },
+                icon: Some(solid_icon(30, 90, 245)),
+                width_ratio: 1.0,
+            },
+        ];
+
+        let cfg = DockConfig::default();
+        let mut anim = DockAnimator::new();
+        let rest = anim.step(0.016, &items, &cfg, 1.0, 600.0, 170.0);
+
+        // Drag red icon directly over the blue icon so the two rects overlap
+        let blue_cx = rest.items[1].slot_center_x;
+        let grab = rest.items[0].rect.w * 0.5;
+        anim.start_drag("pin:red".to_string(), rest.items[0].slot_center_x, grab);
+        anim.update_drag_x(blue_cx);
+        let mut layout = rest;
+        for _ in 0..30 {
+            layout = anim.step(0.016, &items, &cfg, 1.0, 600.0, 170.0);
+        }
+        assert!(layout.drag_drop_slot_rect.is_some());
+        assert_eq!(layout.dragged_item_index, Some(0));
+
+        let w = 600u32;
+        let h = 170u32;
+        let mut buf = vec![0u32; (w * h) as usize];
+
+        let modes = [
+            ThemePalette::dark(),
+            ThemePalette::light(),
+            ThemePalette::dark().with_opacity(0),
+        ];
+        for palette in modes {
+            render_dock_frame(&mut buf, w, h, &layout, &items, &palette, 1.0);
+
+            for &px in &buf {
+                let (r, g, b, a) = unpack_bgra(px);
+                assert!(r <= a && g <= a && b <= a, "invalid premul pixel {r},{g},{b},{a}");
+            }
+
+            // Center of the overlapped blue slot must show the dragged red icon on top
+            let ox = (layout.items[1].rect.center_x().round() as u32).min(w - 1);
+            let oy = (layout.items[1].rect.center_y().round() as u32).min(h - 1);
+            let (r, _g, b, a) = unpack_bgra(buf[(oy * w + ox) as usize]);
+            assert_eq!(a, 255);
+            assert!(r > 200 && b < 80, "expected dragged red icon on top, got r={r} b={b}");
+
+            // At 0% opacity, the vacated landing-slot well must stay invisible hit-layer alpha=1
+            if palette.background_opacity == 0 {
+                let slot = layout.drag_drop_slot_rect.unwrap();
+                let sx = (slot.x + 8.0).round() as u32;
+                let sy = (slot.y + 8.0).round() as u32;
+                let slot_px = buf[(sy * w + sx) as usize];
+                assert_eq!(
+                    slot_px, 0x0100_0000,
+                    "expected invisible hit-layer inside vacated slot at 0% opacity, got 0x{slot_px:08x}"
+                );
             }
         }
     }

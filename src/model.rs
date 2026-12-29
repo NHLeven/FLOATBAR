@@ -1515,6 +1515,11 @@ pub enum DockItemKind {
         is_charging: bool,
         pct: u8,
     },
+    RamCleaner {
+        usage_pct: u8,
+        phase: crate::ram_cleaner::RamCleanerPhase,
+        short_label: String,
+    },
     Screenshot,
     ToggleTaskbar {
         windows_taskbar_visible: bool,
@@ -2036,6 +2041,52 @@ pub fn stabilize_running_groups(
     *groups = coalesced;
 }
 
+#[inline]
+fn deterministic_key_hash(key: &str) -> u32 {
+    key.bytes().fold(0x811c_9dc5u32, |acc, b| {
+        (acc ^ b as u32).wrapping_mul(0x0100_0193)
+    })
+}
+
+/// Moves the element at `from` to index `to` via slice rotation.
+/// Returns `true` iff `from != to` and both indices are in bounds.
+pub fn reorder_slice_element<T>(slice: &mut [T], from: usize, to: usize) -> bool {
+    let len = slice.len();
+    if from == to || from >= len || to >= len {
+        return false;
+    }
+    if from < to {
+        slice[from..=to].rotate_left(1);
+    } else {
+        slice[to..=from].rotate_right(1);
+    }
+    true
+}
+
+/// Computes the target slot index for a dragged app given ascending horizontal
+/// `slot_centers`, the item's `current_slot`, its live horizontal center
+/// `drag_center_x`, and a deadzone `hysteresis_px` to prevent boundary jitter.
+pub fn compute_reorder_target_slot(
+    slot_centers: &[f32],
+    current_slot: usize,
+    drag_center_x: f32,
+    hysteresis_px: f32,
+) -> usize {
+    let len = slot_centers.len();
+    if len == 0 {
+        return 0;
+    }
+    let mut s = current_slot.min(len - 1);
+    let h = hysteresis_px.max(0.0);
+    while s + 1 < len && drag_center_x > slot_centers[s + 1] + h {
+        s += 1;
+    }
+    while s > 0 && drag_center_x < slot_centers[s - 1] - h {
+        s -= 1;
+    }
+    s
+}
+
 #[derive(Clone)]
 pub struct UtilIconSet {
     pub start: Arc<IconImage>,
@@ -2077,6 +2128,10 @@ pub struct MergeOptions<'a> {
     pub show_system_utility: bool,
     pub system: &'a SystemSnapshot,
     pub system_icon: Option<Arc<IconImage>>,
+    pub show_ram_cleaner: bool,
+    pub ram_cleaner: &'a crate::ram_cleaner::RamCleanerSnapshot,
+    pub ram_cleaner_icon: Option<Arc<IconImage>>,
+    pub now_ms: u64,
     pub show_screenshot: bool,
     pub show_taskbar_toggle: bool,
     pub windows_taskbar_visible: bool,
@@ -2131,9 +2186,16 @@ pub fn merge_dock_items(
     }
 
     let mut matched_keys = HashSet::new();
+    let mut seen_pin_ids = HashSet::new();
 
     for (idx, p) in pinned.iter().enumerate() {
         let key = pinned_app_key(p);
+        let pin_id = if seen_pin_ids.insert(key.clone()) {
+            format!("pin:{key}")
+        } else {
+            format!("pin:{key}:{idx}")
+        };
+        let key_hash = deterministic_key_hash(&key);
         let run_match = p
             .aumid
             .as_deref()
@@ -2150,7 +2212,7 @@ pub fn merge_dock_items(
             .cloned()
             .or_else(|| pinned_icons.get(&normalize_app_key(&p.path)).cloned())
             .or_else(|| run_match.and_then(|r| r.icon.clone()))
-            .or_else(|| Some(Arc::new(IconImage::procedural_app_badge(&p.name, idx as u32, 64))));
+            .or_else(|| Some(Arc::new(IconImage::procedural_app_badge(&p.name, key_hash, 64))));
 
         let effective_aumid = p
             .aumid
@@ -2158,7 +2220,7 @@ pub fn merge_dock_items(
             .or_else(|| run_match.and_then(|r| r.aumid.clone()));
 
         items.push(DockItem {
-            id: format!("pin:{key}:{idx}"),
+            id: pin_id,
             title: p.name.clone(),
             kind: DockItemKind::App {
                 key,
@@ -2220,6 +2282,7 @@ pub fn merge_dock_items(
         || opts.show_bluetooth
         || opts.show_volume
         || opts.show_system_utility
+        || opts.show_ram_cleaner
         || opts.show_screenshot
         || opts.show_taskbar_toggle
         || opts.show_weather
@@ -2294,6 +2357,25 @@ pub fn merge_dock_items(
                 pct,
             },
             icon: Some(s_icon),
+            width_ratio: 1.0,
+        });
+    }
+
+    if opts.show_ram_cleaner {
+        let usage_pct = opts.ram_cleaner.usage_pct.min(100);
+        let phase = opts.ram_cleaner.phase;
+        let r_icon = opts.ram_cleaner_icon.clone().unwrap_or_else(|| {
+            Arc::new(crate::ram_cleaner::ram_cleaner_tile_icon(64, usage_pct, phase))
+        });
+        items.push(DockItem {
+            id: "util:ram_cleaner".to_string(),
+            title: opts.ram_cleaner.tooltip_text(),
+            kind: DockItemKind::RamCleaner {
+                usage_pct,
+                phase,
+                short_label: opts.ram_cleaner.short_label(opts.now_ms),
+            },
+            icon: Some(r_icon),
             width_ratio: 1.0,
         });
     }
@@ -2524,6 +2606,10 @@ mod tests {
             battery_pct: 85,
             is_charging: true,
         };
+        let ram_cleaner = crate::ram_cleaner::RamCleanerSnapshot {
+            usage_pct: 48,
+            ..crate::ram_cleaner::RamCleanerSnapshot::default()
+        };
         let weather = WeatherInfo::from_wmo_code(28.0, 0, true, "Hanoi".to_string());
         let clock = ClockSnapshot::from_parts(2026, 12, 7, 1, 9, 7);
         let opts = MergeOptions {
@@ -2536,6 +2622,10 @@ mod tests {
             show_system_utility: true,
             system: &system,
             system_icon: None,
+            show_ram_cleaner: true,
+            ram_cleaner: &ram_cleaner,
+            ram_cleaner_icon: None,
+            now_ms: 0,
             show_screenshot: true,
             show_taskbar_toggle: true,
             windows_taskbar_visible: true,
@@ -2551,7 +2641,7 @@ mod tests {
         };
         let merged = merge_dock_items(&pinned, &running, &HashMap::new(), &opts, &util_icons);
 
-        assert_eq!(merged.len(), 17);
+        assert_eq!(merged.len(), 18);
         assert!(matches!(merged[0].kind, DockItemKind::StartMenu));
         assert!(merged[1].is_separator());
         assert!(merged[2].is_running());
@@ -2567,13 +2657,18 @@ mod tests {
         assert!(matches!(merged[8].kind, DockItemKind::Wifi));
         assert!(matches!(merged[9].kind, DockItemKind::Bluetooth));
         assert!(matches!(merged[10].kind, DockItemKind::SystemUtility { pct: 85, has_battery: true, .. }));
-        assert!(matches!(merged[11].kind, DockItemKind::Screenshot));
-        assert!(matches!(merged[12].kind, DockItemKind::ToggleTaskbar { .. }));
-        assert!(matches!(merged[13].kind, DockItemKind::Weather { .. }));
-        assert!(matches!(merged[14].kind, DockItemKind::Clock { .. }));
-        assert!((merged[14].width_ratio - 1.36).abs() < 0.01);
-        assert!(matches!(merged[15].kind, DockItemKind::ShowDesktop));
-        assert!(matches!(merged[16].kind, DockItemKind::RecycleBin));
+        assert!(matches!(
+            &merged[11].kind,
+            DockItemKind::RamCleaner { usage_pct: 48, short_label, .. } if short_label == "48%"
+        ));
+        assert_eq!(merged[11].id, "util:ram_cleaner");
+        assert!(matches!(merged[12].kind, DockItemKind::Screenshot));
+        assert!(matches!(merged[13].kind, DockItemKind::ToggleTaskbar { .. }));
+        assert!(matches!(merged[14].kind, DockItemKind::Weather { .. }));
+        assert!(matches!(merged[15].kind, DockItemKind::Clock { .. }));
+        assert!((merged[15].width_ratio - 1.36).abs() < 0.01);
+        assert!(matches!(merged[16].kind, DockItemKind::ShowDesktop));
+        assert!(matches!(merged[17].kind, DockItemKind::RecycleBin));
     }
 
     #[test]
@@ -2760,5 +2855,126 @@ mod tests {
         ] {
             assert_eq!(canonical_app_key(repr), "xbox", "failed for {repr}");
         }
+    }
+
+    #[test]
+    fn reorder_slice_element_rotates_in_both_directions_and_validates_bounds() {
+        let mut items = vec!["a", "b", "c", "d", "e"];
+        assert!(reorder_slice_element(&mut items, 1, 3));
+        assert_eq!(items, vec!["a", "c", "d", "b", "e"]);
+
+        assert!(reorder_slice_element(&mut items, 4, 0));
+        assert_eq!(items, vec!["e", "a", "c", "d", "b"]);
+
+        assert!(!reorder_slice_element(&mut items, 2, 2));
+        assert!(!reorder_slice_element(&mut items, 0, 5));
+        assert!(!reorder_slice_element(&mut items, 5, 0));
+        assert_eq!(items, vec!["e", "a", "c", "d", "b"]);
+
+        let mut empty: Vec<i32> = vec![];
+        assert!(!reorder_slice_element(&mut empty, 0, 0));
+    }
+
+    #[test]
+    fn compute_reorder_target_slot_respects_hysteresis_and_multi_slot_jumps() {
+        let centers = [100.0, 200.0, 300.0, 400.0];
+        let h = 12.0;
+
+        // Inside deadzone around neighbor center -> stay put
+        assert_eq!(compute_reorder_target_slot(&centers, 1, 300.0, h), 1);
+        assert_eq!(compute_reorder_target_slot(&centers, 1, 311.5, h), 1);
+        assert_eq!(compute_reorder_target_slot(&centers, 1, 312.5, h), 2);
+
+        // Moving left requires clearing slot_centers[s - 1] - h
+        assert_eq!(compute_reorder_target_slot(&centers, 2, 200.0, h), 2);
+        assert_eq!(compute_reorder_target_slot(&centers, 2, 188.5, h), 2);
+        assert_eq!(compute_reorder_target_slot(&centers, 2, 187.5, h), 1);
+
+        // Multi-slot jump in one step
+        assert_eq!(compute_reorder_target_slot(&centers, 0, 450.0, h), 3);
+        assert_eq!(compute_reorder_target_slot(&centers, 3, 50.0, h), 0);
+
+        // Edge cases: empty slice, clamped current_slot, negative hysteresis
+        assert_eq!(compute_reorder_target_slot(&[], 0, 100.0, h), 0);
+        assert_eq!(compute_reorder_target_slot(&centers, 99, 395.0, h), 3);
+        assert_eq!(compute_reorder_target_slot(&centers, 1, 301.0, -5.0), 2);
+    }
+
+    #[test]
+    fn merge_keeps_stable_pin_ids_and_badge_icons_across_swaps_and_disambiguates_dupes() {
+        let make_pin = |name: &str, path: &str| PinnedApp {
+            name: name.to_string(),
+            path: path.to_string(),
+            args: None,
+            icon_path: None,
+            aumid: None,
+        };
+        let util_icons = UtilIconSet::default();
+        let audio = AudioSnapshot {
+            volume_pct: 50,
+            muted: false,
+            device_name: "Speakers".to_string(),
+            available: false,
+        };
+        let system = SystemSnapshot {
+            cpu_pct: 0,
+            ram_pct: 0,
+            ram_used_gb: 0.0,
+            ram_total_gb: 0.0,
+            has_battery: false,
+            battery_pct: 0,
+            is_charging: false,
+        };
+        let ram_cleaner = crate::ram_cleaner::RamCleanerSnapshot::default();
+        let weather = WeatherInfo::from_wmo_code(20.0, 0, true, "City".to_string());
+        let clock = ClockSnapshot::from_parts(2026, 12, 28, 1, 12, 0);
+        let opts = MergeOptions {
+            show_start: false,
+            show_wifi: false,
+            show_bluetooth: false,
+            show_volume: false,
+            audio: &audio,
+            volume_icon: None,
+            show_system_utility: false,
+            system: &system,
+            system_icon: None,
+            show_ram_cleaner: false,
+            ram_cleaner: &ram_cleaner,
+            ram_cleaner_icon: None,
+            now_ms: 0,
+            show_screenshot: false,
+            show_taskbar_toggle: false,
+            windows_taskbar_visible: false,
+            show_weather: false,
+            weather: &weather,
+            weather_unit: WeatherUnit::Celsius,
+            weather_icon: None,
+            show_clock: false,
+            clock: &clock,
+            show_desktop: false,
+            show_recycle_bin: false,
+            is_dark: true,
+        };
+
+        let p1 = vec![
+            make_pin("Alpha", r"C:\Apps\alpha.exe"),
+            make_pin("Beta", r"C:\Apps\beta.exe"),
+            make_pin("Alpha Copy", r"C:\Apps\alpha.exe"),
+        ];
+        let m1 = merge_dock_items(&p1, &[], &HashMap::new(), &opts, &util_icons);
+        assert_eq!(m1[0].id, "pin:alpha");
+        assert_eq!(m1[1].id, "pin:beta");
+        assert_eq!(m1[2].id, "pin:alpha:2");
+
+        // Swap Alpha and Beta order: IDs and procedural fallback badge pixels must stay identical
+        let p2 = vec![
+            make_pin("Beta", r"C:\Apps\beta.exe"),
+            make_pin("Alpha", r"C:\Apps\alpha.exe"),
+        ];
+        let m2 = merge_dock_items(&p2, &[], &HashMap::new(), &opts, &util_icons);
+        assert_eq!(m2[0].id, "pin:beta");
+        assert_eq!(m2[1].id, "pin:alpha");
+        assert_eq!(m1[0].icon, m2[1].icon);
+        assert_eq!(m1[1].icon, m2[0].icon);
     }
 }

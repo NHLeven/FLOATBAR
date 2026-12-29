@@ -42,6 +42,8 @@ pub struct ComputedItem {
     pub index: usize,
     pub is_separator: bool,
     pub rect: RectF,
+    pub slot_center_x: f32,
+    pub is_dragged: bool,
     pub scale: f32,
     pub bounce_offset: f32,
     pub is_running: bool,
@@ -72,6 +74,8 @@ pub struct ComputedLayout {
     pub hover_intensity: f32,
     pub hover_bulge_px: f32,
     pub hover_sigma_px: f32,
+    pub dragged_item_index: Option<usize>,
+    pub drag_drop_slot_rect: Option<RectF>,
 }
 
 impl ComputedLayout {
@@ -145,6 +149,9 @@ impl ComputedLayout {
 struct ItemAnimState {
     scale: f32,
     bounce_elapsed: Option<f32>,
+    last_order_index: Option<usize>,
+    last_slot_center_x: f32,
+    reorder_offset_x: f32,
 }
 
 impl Default for ItemAnimState {
@@ -152,6 +159,9 @@ impl Default for ItemAnimState {
         Self {
             scale: 1.0,
             bounce_elapsed: None,
+            last_order_index: None,
+            last_slot_center_x: 0.0,
+            reorder_offset_x: 0.0,
         }
     }
 }
@@ -173,6 +183,11 @@ pub struct DockAnimator {
     tooltip_x: f32,
     tooltip_x_initialized: bool,
     suppress_tooltip: bool,
+    drag_item_id: Option<String>,
+    drag_cursor_x: f32,
+    drag_grab_offset_x: f32,
+    last_dragged_center_x: Option<f32>,
+    last_dragged_slot_center_x: Option<f32>,
     settled: bool,
 }
 
@@ -201,6 +216,11 @@ impl DockAnimator {
             tooltip_x: 0.0,
             tooltip_x_initialized: false,
             suppress_tooltip: false,
+            drag_item_id: None,
+            drag_cursor_x: 0.0,
+            drag_grab_offset_x: 0.0,
+            last_dragged_center_x: None,
+            last_dragged_slot_center_x: None,
             settled: false,
         }
     }
@@ -214,6 +234,59 @@ impl DockAnimator {
             self.suppress_tooltip = suppress;
             self.settled = false;
         }
+    }
+
+    pub fn start_drag(&mut self, item_id: String, cursor_x: f32, grab_offset_x: f32) {
+        self.drag_item_id = Some(item_id);
+        self.drag_cursor_x = cursor_x;
+        self.drag_grab_offset_x = grab_offset_x;
+        self.last_dragged_center_x = None;
+        self.last_dragged_slot_center_x = None;
+        self.settled = false;
+    }
+
+    pub fn update_drag_x(&mut self, cursor_x: f32) {
+        if (self.drag_cursor_x - cursor_x).abs() > 0.05 {
+            self.drag_cursor_x = cursor_x;
+            self.settled = false;
+        }
+    }
+
+    pub fn rename_drag_item(&mut self, old_id: &str, new_id: String) {
+        if old_id == new_id {
+            return;
+        }
+        if let Some(st) = self.item_states.remove(old_id) {
+            self.item_states.insert(new_id.clone(), st);
+        }
+        if self.drag_item_id.as_deref() == Some(old_id) {
+            self.drag_item_id = Some(new_id);
+        }
+        self.settled = false;
+    }
+
+    pub fn end_drag(&mut self) {
+        if let Some(id) = self.drag_item_id.take() {
+            if let (Some(drag_cx), Some(slot_cx)) = (
+                self.last_dragged_center_x.take(),
+                self.last_dragged_slot_center_x.take(),
+            ) {
+                let st = self.item_states.entry(id).or_default();
+                st.reorder_offset_x = drag_cx - slot_cx;
+            } else {
+                self.last_dragged_center_x = None;
+                self.last_dragged_slot_center_x = None;
+            }
+            self.settled = false;
+        }
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.drag_item_id.is_some()
+    }
+
+    pub fn dragged_item_id(&self) -> Option<&str> {
+        self.drag_item_id.as_deref()
     }
 
     pub fn set_cursor(&mut self, x: f32, y: f32) {
@@ -334,8 +407,9 @@ impl DockAnimator {
 
         // Prune stale item animation states to keep map bounded
         if self.item_states.len() > items.len() + 16 {
+            let drag_id = self.drag_item_id.as_deref();
             self.item_states
-                .retain(|k, _| items.iter().any(|it| &it.id == k));
+                .retain(|k, _| drag_id == Some(k.as_str()) || items.iter().any(|it| &it.id == k));
         }
 
         // 1. Update hide slide animation
@@ -388,7 +462,15 @@ impl DockAnimator {
                 continue;
             }
 
-            let target_scale = if self.cursor_in_dock && !self.target_hidden && max_mag > 1.001 {
+            let is_dragged =
+                self.drag_item_id.as_deref() == Some(item.id.as_str()) && !self.target_hidden;
+            let target_scale = if is_dragged {
+                if max_mag <= 1.05 {
+                    1.18
+                } else {
+                    max_mag.clamp(1.16, 1.38)
+                }
+            } else if self.cursor_in_dock && !self.target_hidden && max_mag > 1.001 {
                 let dist = (rest_centers[i] - self.cursor_x).abs() / mag_radius;
                 if dist < 1.0 {
                     1.0 + (max_mag - 1.0) * 0.5 * (1.0 + (PI * dist).cos())
@@ -481,9 +563,14 @@ impl DockAnimator {
 
         let mut computed_items = Vec::with_capacity(items.len());
         let mut cur_x = pill_x + pad_x;
+        let mut dragged_item_index: Option<usize> = None;
+        let mut drag_drop_slot_rect: Option<RectF> = None;
+        let max_reorder_offset = (canvas_w * 0.5).max(80.0);
 
         for (i, item) in items.iter().enumerate() {
             let w = anim_widths[i];
+            let slot_x = cur_x;
+            let slot_center_x = cur_x + w * 0.5;
             if item.is_separator() {
                 let sx = cur_x + (w - sep_w) * 0.5;
                 let sh = pill_h * 0.62;
@@ -492,6 +579,8 @@ impl DockAnimator {
                     index: i,
                     is_separator: true,
                     rect: RectF::new(sx, sy, sep_w, sh),
+                    slot_center_x,
+                    is_dragged: false,
                     scale: 1.0,
                     bounce_offset: 0.0,
                     is_running: false,
@@ -500,9 +589,57 @@ impl DockAnimator {
                     dot_center: None,
                 });
             } else {
+                let is_dragged =
+                    self.drag_item_id.as_deref() == Some(item.id.as_str()) && !self.target_hidden;
+
+                let reorder_off = {
+                    let st = self.item_states.entry(item.id.clone()).or_default();
+                    if let Some(prev_idx) = st.last_order_index {
+                        if prev_idx != i {
+                            st.reorder_offset_x = (st.reorder_offset_x
+                                + (st.last_slot_center_x - slot_center_x))
+                                .clamp(-max_reorder_offset, max_reorder_offset);
+                        }
+                    }
+                    st.last_order_index = Some(i);
+                    st.last_slot_center_x = slot_center_x;
+
+                    if is_dragged {
+                        st.reorder_offset_x = 0.0;
+                        0.0
+                    } else {
+                        st.reorder_offset_x *= (-24.0 * dt).exp();
+                        if st.reorder_offset_x.abs() < 0.25 {
+                            st.reorder_offset_x = 0.0;
+                        } else {
+                            any_still_moving = true;
+                        }
+                        st.reorder_offset_x
+                    }
+                };
+
                 let h = base_icon * current_scales[i];
-                let iy = icon_baseline_y - h - current_bounces[i];
-                let rect = RectF::new(cur_x, iy, w, h);
+                let (ix, iy) = if is_dragged {
+                    let min_x = pill_rect.x + 2.0 * dpi;
+                    let max_x = (pill_rect.right() - w - 2.0 * dpi).max(min_x);
+                    let dragged_x =
+                        (self.drag_cursor_x - self.drag_grab_offset_x).clamp(min_x, max_x);
+                    let dragged_y = icon_baseline_y - h - current_bounces[i] - 6.5 * dpi;
+                    dragged_item_index = Some(i);
+                    drag_drop_slot_rect = Some(RectF::new(
+                        slot_x,
+                        icon_baseline_y - base_icon,
+                        w,
+                        base_icon,
+                    ));
+                    self.last_dragged_center_x = Some(dragged_x + w * 0.5);
+                    self.last_dragged_slot_center_x = Some(slot_center_x);
+                    (dragged_x, dragged_y)
+                } else {
+                    (cur_x + reorder_off, icon_baseline_y - h - current_bounces[i])
+                };
+
+                let rect = RectF::new(ix, iy, w, h);
                 let dot_center = if cfg.show_running_dots && item.is_running() {
                     Some((rect.center_x(), dot_y))
                 } else {
@@ -512,6 +649,8 @@ impl DockAnimator {
                     index: i,
                     is_separator: false,
                     rect,
+                    slot_center_x,
+                    is_dragged,
                     scale: current_scales[i],
                     bounce_offset: current_bounces[i],
                     is_running: item.is_running(),
@@ -549,8 +688,9 @@ impl DockAnimator {
         self.hovered_index = new_hovered;
 
         // 5b. Smooth taskbar pill hover wave bulge & spotlight focus tracking
+        let focus_target_idx = dragged_item_index.or(self.hovered_index);
         let target_hover_intensity =
-            if cfg.hover_pill_bulge && self.hovered_index.is_some() && !self.target_hidden {
+            if cfg.hover_pill_bulge && focus_target_idx.is_some() && !self.target_hidden {
                 1.0
             } else {
                 0.0
@@ -564,7 +704,7 @@ impl DockAnimator {
         }
 
         let mut hovered_scale = 1.0_f32;
-        if let Some(idx) = self.hovered_index {
+        if let Some(idx) = focus_target_idx {
             if let Some(ci) = computed_items.get(idx) {
                 hovered_scale = ci.scale;
                 let tx = ci.rect.center_x();
@@ -574,7 +714,11 @@ impl DockAnimator {
                     self.hover_focus_w = tw;
                     self.hover_focus_initialized = true;
                 } else {
-                    let focus_rate = 1.0 - (-22.0 * dt).exp();
+                    let focus_rate = if dragged_item_index.is_some() {
+                        1.0 - (-28.0 * dt).exp()
+                    } else {
+                        1.0 - (-22.0 * dt).exp()
+                    };
                     self.hover_focus_x += (tx - self.hover_focus_x) * focus_rate;
                     self.hover_focus_w += (tw - self.hover_focus_w) * focus_rate;
                     if (tx - self.hover_focus_x).abs() < 0.2 {
@@ -617,6 +761,7 @@ impl DockAnimator {
             && cfg.show_tooltips
             && !self.target_hidden
             && !self.suppress_tooltip
+            && !self.is_dragging()
         {
             1.0
         } else {
@@ -699,6 +844,8 @@ impl DockAnimator {
             hover_intensity: self.hover_intensity,
             hover_bulge_px,
             hover_sigma_px,
+            dragged_item_index,
+            drag_drop_slot_rect,
         }
     }
 }
@@ -1085,5 +1232,169 @@ mod tests {
         }
         assert_eq!(hovered.hover_bulge_px, 0.0);
         assert!(!anim.is_animating());
+    }
+
+    #[test]
+    fn drag_lifts_clamps_suppresses_tooltip_tracks_focus_and_boosts_scale() {
+        let items = sample_items(5);
+        let mut cfg = DockConfig::default();
+        cfg.magnification = 1.0; // exercises fallback 1.18 drag boost
+        cfg.show_tooltips = true;
+        cfg.hover_pill_bulge = true;
+        let mut anim = DockAnimator::new();
+
+        let rest = anim.step(0.016, &items, &cfg, 1.0, 1000.0, 180.0);
+        let start_cx = rest.items[1].slot_center_x;
+        let start_cy = rest.items[1].rect.center_y();
+        let rest_y = rest.items[1].rect.y;
+
+        // First establish hover + tooltip
+        anim.set_cursor(start_cx, start_cy);
+        let mut hovered = rest.clone();
+        for _ in 0..40 {
+            hovered = anim.step(0.016, &items, &cfg, 1.0, 1000.0, 180.0);
+        }
+        assert!(hovered.tooltip.is_some(), "tooltip should be visible before drag");
+
+        // Start drag and move right toward item 3
+        let grab_offset = hovered.items[1].rect.w * 0.5;
+        anim.start_drag(items[1].id.clone(), start_cx, grab_offset);
+        assert!(anim.is_dragging());
+        assert_eq!(anim.dragged_item_id(), Some(items[1].id.as_str()));
+
+        let target_cursor_x = rest.items[3].slot_center_x;
+        anim.update_drag_x(target_cursor_x);
+
+        let mut dragged = hovered;
+        for _ in 0..50 {
+            dragged = anim.step(0.016, &items, &cfg, 1.0, 1000.0, 180.0);
+        }
+
+        assert_eq!(dragged.dragged_item_index, Some(1));
+        assert!(dragged.items[1].is_dragged);
+        assert!(!dragged.items[0].is_dragged);
+        assert!(dragged.drag_drop_slot_rect.is_some());
+        let slot_rect = dragged.drag_drop_slot_rect.unwrap();
+        assert!((slot_rect.center_x() - dragged.items[1].slot_center_x).abs() < 0.01);
+
+        // Scale boosted to 1.18 when max_mag <= 1.05
+        assert!(
+            (dragged.items[1].scale - 1.18).abs() < 0.02,
+            "expected ~1.18 drag scale, got {}",
+            dragged.items[1].scale
+        );
+        // Dragged icon anchors its grab offset at cursor X and floats upward by > 6.5px (+ extra height from 1.18x scale)
+        assert!(
+            (dragged.items[1].rect.x - (target_cursor_x - grab_offset)).abs() < 0.01,
+            "expected rect.x={} near {}",
+            dragged.items[1].rect.x,
+            target_cursor_x - grab_offset
+        );
+        assert!(dragged.items[1].rect.y < rest_y - 6.0);
+
+        // Tooltip must be suppressed while dragging
+        assert!(dragged.tooltip.is_none(), "tooltip should hide during drag");
+
+        // Liquid-glass bulge focus follows the dragged icon's live center
+        let hx = dragged.hover_focus_x.expect("hover focus during drag");
+        assert!(
+            (hx - dragged.items[1].rect.center_x()).abs() < 2.0,
+            "expected focus {hx} near dragged center {}",
+            dragged.items[1].rect.center_x()
+        );
+
+        // Out-of-bounds drag X clamps strictly within pill interior
+        anim.update_drag_x(9999.0);
+        let clamped_r = anim.step(0.016, &items, &cfg, 1.0, 1000.0, 180.0);
+        assert!(clamped_r.items[1].rect.right() <= clamped_r.pill_rect.right() - 1.9);
+
+        anim.update_drag_x(-500.0);
+        let clamped_l = anim.step(0.016, &items, &cfg, 1.0, 1000.0, 180.0);
+        assert!(clamped_l.items[1].rect.x >= clamped_l.pill_rect.x + 1.9);
+    }
+
+    #[test]
+    fn neighbor_swap_and_post_drop_glide_converge_and_rename_preserves_drag() {
+        let mut items = sample_items(4);
+        let mut cfg = DockConfig::default();
+        cfg.magnification = 1.0;
+        let mut anim = DockAnimator::new();
+
+        // Warm up at rest
+        let rest = anim.step(0.016, &items, &cfg, 1.0, 1000.0, 180.0);
+        let slot0 = rest.items[0].slot_center_x;
+        let slot1 = rest.items[1].slot_center_x;
+        let drag_w = rest.items[0].rect.w;
+
+        // Start dragging item 0 toward slot 1 (and past it)
+        anim.start_drag(items[0].id.clone(), slot0, drag_w * 0.5);
+        anim.update_drag_x(slot1 + 18.0);
+        let _ = anim.step(0.016, &items, &cfg, 1.0, 1000.0, 180.0);
+
+        // Simulate unpinned->pinned ID promotion mid-drag
+        let old_id = items[0].id.clone();
+        let new_id = "pin:promoted0".to_string();
+        items[0].id = new_id.clone();
+        anim.rename_drag_item(&old_id, new_id.clone());
+        assert_eq!(anim.dragged_item_id(), Some(new_id.as_str()));
+
+        // Swap item 0 and item 1 in array order
+        items.swap(0, 1);
+        let after_swap = anim.step(0.016, &items, &cfg, 1.0, 1000.0, 180.0);
+
+        // Neighbor (old item 1, now at index 0) must still be near old slot1 and gliding left toward slot0
+        let neighbor_cx = after_swap.items[0].rect.center_x();
+        assert!(
+            neighbor_cx > after_swap.items[0].slot_center_x + 15.0,
+            "expected neighbor glide offset, got cx={neighbor_cx} slot={}",
+            after_swap.items[0].slot_center_x
+        );
+
+        // Release drag: dropped item (now at index 1) should glide smoothly from release point (slot1 + 18) into slot1
+        let release_cx = after_swap.items[1].rect.center_x();
+        anim.end_drag();
+        assert!(!anim.is_dragging());
+        let after_drop = anim.step(0.016, &items, &cfg, 1.0, 1000.0, 180.0);
+        let dropped_cx = after_drop.items[1].rect.center_x();
+        assert!(
+            dropped_cx > after_drop.items[1].slot_center_x + 5.0
+                && dropped_cx <= release_cx + 1.0,
+            "expected post-drop glide between slot {} and release {release_cx}, got {dropped_cx}",
+            after_drop.items[1].slot_center_x
+        );
+
+        // Converge to idle settled state
+        let mut final_layout = after_drop;
+        for _ in 0..120 {
+            final_layout = anim.step(0.016, &items, &cfg, 1.0, 1000.0, 180.0);
+        }
+        assert!(
+            (final_layout.items[0].rect.center_x() - final_layout.items[0].slot_center_x).abs()
+                < 0.5
+        );
+        assert!(
+            (final_layout.items[1].rect.center_x() - final_layout.items[1].slot_center_x).abs()
+                < 0.5
+        );
+        assert!(!anim.is_animating(), "animator should settle after glides");
+    }
+
+    #[test]
+    fn normal_hover_magnification_does_not_trigger_reorder_glide() {
+        let items = sample_items(5);
+        let cfg = DockConfig::default();
+        let mut anim = DockAnimator::new();
+
+        let rest = anim.step(0.016, &items, &cfg, 1.0, 1000.0, 180.0);
+        anim.set_cursor(rest.items[2].slot_center_x, rest.items[2].rect.center_y());
+        let hovered = anim.step(0.016, &items, &cfg, 1.0, 1000.0, 180.0);
+
+        for ci in &hovered.items {
+            assert!(
+                (ci.rect.center_x() - ci.slot_center_x).abs() < 0.01,
+                "hover magnification shifted item {} away from its slot center",
+                ci.index
+            );
+        }
     }
 }

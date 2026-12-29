@@ -1,6 +1,8 @@
 use crate::config::{AutoHideMode, DockConfig, TaskbarMode, ThemeMode};
 use crate::layout::RectF;
+use crate::media::{MediaIslandConfig, MediaIslandPlacement, MediaIslandSide, MediaSnapshot};
 use crate::model::{blend_over_premul, premul_bgra, AudioSnapshot, SystemSnapshot};
+use crate::ram_cleaner::{can_block_group, ProcessVerdict, RamCleanerConfig, RamCleanerSnapshot};
 use crate::weather::WeatherUnit;
 use crate::win32::audio::AudioOutputDevice;
 use crate::win32::dpi::MonitorInfo;
@@ -59,6 +61,7 @@ pub const CMD_TOGGLE_HOVER_BULGE: u32 = 1052;
 pub const CMD_TOGGLE_VOLUME_BTN: u32 = 1053;
 pub const CMD_TOGGLE_SYSTEM_BTN: u32 = 1054;
 pub const CMD_TOGGLE_SCREENSHOT_BTN: u32 = 1055;
+pub const CMD_TOGGLE_RAM_CLEANER_BTN: u32 = 1056;
 
 pub const CMD_OPACITY_0: u32 = 1060;
 pub const CMD_OPACITY_20: u32 = 1061;
@@ -145,6 +148,34 @@ pub const CMD_SHOT_SNIP: u32 = 3751;
 pub const CMD_SHOT_CLIPBOARD: u32 = 3752;
 pub const CMD_SHOT_HIDE_ICON: u32 = 3753;
 
+pub const CMD_ISLAND_TOGGLE_ENABLED: u32 = 3801;
+pub const CMD_ISLAND_PLACE_TOP: u32 = 3802;
+pub const CMD_ISLAND_PLACE_DOCK: u32 = 3803;
+pub const CMD_ISLAND_SIDE_RIGHT: u32 = 3804;
+pub const CMD_ISLAND_SIDE_LEFT: u32 = 3805;
+pub const CMD_ISLAND_TOGGLE_LYRICS: u32 = 3806;
+pub const CMD_ISLAND_TOGGLE_HIDE_SPOTIFY: u32 = 3807;
+pub const CMD_ISLAND_TOGGLE_HIDE_FULLSCREEN: u32 = 3808;
+pub const CMD_ISLAND_FOCUS_SPOTIFY: u32 = 3809;
+pub const CMD_ISLAND_TOGGLE_TRANSLATE: u32 = 3810;
+pub const CMD_ISLAND_TOGGLE_AUTO_SPOTIFY: u32 = 3811;
+pub const CMD_ISLAND_REPAIR_SPICETIFY: u32 = 3812;
+pub const CMD_ISLAND_INSTALL_SPICETIFY: u32 = 3813;
+
+pub const CMD_RAM_QUICK_OPTIMIZE: u32 = 3850;
+pub const CMD_RAM_DEEP_OPTIMIZE: u32 = 3851;
+pub const CMD_RAM_SCAN_ONLY: u32 = 3852;
+pub const CMD_RAM_AUTO_OFF: u32 = 3853;
+pub const CMD_RAM_AUTO_80: u32 = 3854;
+pub const CMD_RAM_AUTO_85: u32 = 3855;
+pub const CMD_RAM_AUTO_90: u32 = 3856;
+pub const CMD_RAM_TOGGLE_BLOCKER: u32 = 3857;
+pub const CMD_RAM_OPEN_APP: u32 = 3858;
+pub const CMD_RAM_TASKMGR: u32 = 3859;
+pub const CMD_RAM_HIDE_ICON: u32 = 3860;
+pub const CMD_RAM_KILL_BASE: u32 = 3900;
+pub const CMD_RAM_BLOCK_BASE: u32 = 3910;
+
 pub struct TrayManager {
     hwnd: HWND,
     icon: OwnedHicon,
@@ -221,6 +252,17 @@ impl Drop for OwnedHmenu {
 fn append_item(menu: HMENU, id: u32, label: &str, checked: bool) {
     let w = to_wide(label);
     let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+    unsafe {
+        AppendMenuW(menu, flags, id as usize, w.as_ptr());
+    }
+}
+
+fn append_item_enabled(menu: HMENU, id: u32, label: &str, checked: bool, enabled: bool) {
+    let w = to_wide(label);
+    let mut flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+    if !enabled {
+        flags |= MF_DISABLED | MF_GRAYED;
+    }
     unsafe {
         AppendMenuW(menu, flags, id as usize, w.as_ptr());
     }
@@ -476,6 +518,12 @@ pub fn show_main_dock_menu(
             );
             append_item(
                 wid_menu,
+                CMD_TOGGLE_RAM_CLEANER_BTN,
+                "Nút Tối ưu RAM & Dọn ngầm (WinClean RS)",
+                cfg.ram_cleaner.show_button,
+            );
+            append_item(
+                wid_menu,
                 CMD_TOGGLE_SCREENSHOT_BTN,
                 "Nút Chụp màn hình nhanh (Win+Shift+S)",
                 cfg.show_screenshot_button,
@@ -539,6 +587,153 @@ pub fn show_main_dock_menu(
             );
             let title = to_wide("Tiện ích & Tác vụ nhanh");
             AppendMenuW(menu.0, MF_POPUP, wid_menu as usize, title.as_ptr());
+        }
+
+        // WinClean RS (RAM Cleaner & 3-Layer Blocker) submenu
+        let ram_menu = CreatePopupMenu();
+        if !ram_menu.is_null() {
+            let rc = &cfg.ram_cleaner;
+            append_item(
+                ram_menu,
+                CMD_TOGGLE_RAM_CLEANER_BTN,
+                "Hiện nút Tối ưu RAM trên Dock",
+                rc.show_button,
+            );
+            AppendMenuW(ram_menu, MF_SEPARATOR, 0, null());
+            append_item(
+                ram_menu,
+                CMD_RAM_QUICK_OPTIMIZE,
+                "Quét & Tối ưu RAM ngay (EmptyWorkingSet)",
+                false,
+            );
+            append_item(
+                ram_menu,
+                CMD_RAM_DEEP_OPTIMIZE,
+                "Tối ưu sâu & Đóng app ngầm ngốn RAM",
+                false,
+            );
+            append_item(
+                ram_menu,
+                CMD_RAM_SCAN_ONLY,
+                "Quét phân tích lại tiến trình",
+                false,
+            );
+            AppendMenuW(ram_menu, MF_SEPARATOR, 0, null());
+            let auto_menu = CreatePopupMenu();
+            if !auto_menu.is_null() {
+                append_item(auto_menu, CMD_RAM_AUTO_OFF, "Tắt", rc.auto_trim_threshold_pct == 0);
+                append_item(auto_menu, CMD_RAM_AUTO_80, "80%", rc.auto_trim_threshold_pct == 80);
+                append_item(auto_menu, CMD_RAM_AUTO_85, "85%", rc.auto_trim_threshold_pct == 85);
+                append_item(auto_menu, CMD_RAM_AUTO_90, "90%", rc.auto_trim_threshold_pct == 90);
+                let title = to_wide("Tự động tối ưu khi RAM vượt");
+                AppendMenuW(ram_menu, MF_POPUP, auto_menu as usize, title.as_ptr());
+            }
+            append_item(
+                ram_menu,
+                CMD_RAM_TOGGLE_BLOCKER,
+                "Đồng bộ chặn app ngầm (blocked_apps.json)",
+                rc.enforce_blocked_apps,
+            );
+            AppendMenuW(ram_menu, MF_SEPARATOR, 0, null());
+            append_item(ram_menu, CMD_RAM_OPEN_APP, "Mở ứng dụng WinCleanRS.exe", false);
+            append_item(
+                ram_menu,
+                CMD_RAM_TASKMGR,
+                "Quản lý tác vụ (Task Manager)",
+                false,
+            );
+            let title = to_wide("WinClean RS (Quét & Tối ưu RAM)");
+            AppendMenuW(menu.0, MF_POPUP, ram_menu as usize, title.as_ptr());
+        }
+
+        // SPOTIISLAND (Media Island) submenu
+        let isl_menu = CreatePopupMenu();
+        if !isl_menu.is_null() {
+            let isl = &cfg.media_island;
+            append_item(
+                isl_menu,
+                CMD_ISLAND_TOGGLE_ENABLED,
+                "Bật SPOTIISLAND (Thanh nhạc nổi)",
+                isl.enabled,
+            );
+            AppendMenuW(isl_menu, MF_SEPARATOR, 0, null());
+            append_item(
+                isl_menu,
+                CMD_ISLAND_PLACE_TOP,
+                "Đặt trên đỉnh màn hình (Top Island)",
+                isl.placement == MediaIslandPlacement::TopCenter,
+            );
+            append_item(
+                isl_menu,
+                CMD_ISLAND_PLACE_DOCK,
+                "Đặt ngay kế bên Taskbar (Dock-Adjacent)",
+                isl.placement == MediaIslandPlacement::DockAdjacent,
+            );
+            AppendMenuW(isl_menu, MF_SEPARATOR, 0, null());
+            append_item(
+                isl_menu,
+                CMD_ISLAND_SIDE_RIGHT,
+                "Vị trí kế bên Taskbar: Bên phải",
+                isl.dock_side == MediaIslandSide::Right,
+            );
+            append_item(
+                isl_menu,
+                CMD_ISLAND_SIDE_LEFT,
+                "Vị trí kế bên Taskbar: Bên trái",
+                isl.dock_side == MediaIslandSide::Left,
+            );
+            AppendMenuW(isl_menu, MF_SEPARATOR, 0, null());
+            append_item(
+                isl_menu,
+                CMD_ISLAND_TOGGLE_LYRICS,
+                "Hiển thị lời bài hát đồng bộ (Lyrics)",
+                isl.show_lyrics,
+            );
+            append_item(
+                isl_menu,
+                CMD_ISLAND_TOGGLE_TRANSLATE,
+                "Dịch lời bài hát Tiếng Việt (A/文)",
+                isl.translate_lyrics,
+            );
+            append_item(
+                isl_menu,
+                CMD_ISLAND_TOGGLE_AUTO_SPOTIFY,
+                "Tự bật/tắt theo Spotify",
+                isl.auto_show_with_spotify,
+            );
+            append_item(
+                isl_menu,
+                CMD_ISLAND_TOGGLE_HIDE_SPOTIFY,
+                "Tự ẩn khi đang mở cửa sổ Spotify",
+                isl.hide_when_spotify_visible,
+            );
+            append_item(
+                isl_menu,
+                CMD_ISLAND_TOGGLE_HIDE_FULLSCREEN,
+                "Tự ẩn khi toàn màn hình (Fullscreen)",
+                isl.hide_in_fullscreen,
+            );
+            AppendMenuW(isl_menu, MF_SEPARATOR, 0, null());
+            append_item(
+                isl_menu,
+                CMD_ISLAND_REPAIR_SPICETIFY,
+                "Cài / Sửa kết nối Spicetify Bridge",
+                false,
+            );
+            append_item(
+                isl_menu,
+                CMD_ISLAND_INSTALL_SPICETIFY,
+                "Mở trình cài đặt Spicetify CLI...",
+                false,
+            );
+            append_item(
+                isl_menu,
+                CMD_ISLAND_FOCUS_SPOTIFY,
+                "Mở / Đưa Spotify lên trước",
+                false,
+            );
+            let title = to_wide("SPOTIISLAND (Trình phát nhạc)");
+            AppendMenuW(menu.0, MF_POPUP, isl_menu as usize, title.as_ptr());
         }
 
         AppendMenuW(menu.0, MF_SEPARATOR, 0, null());
@@ -935,6 +1130,298 @@ pub fn show_recycle_bin_context_menu(hwnd: HWND) -> Option<u32> {
             "Ẩn Thùng rác khỏi Dock",
             false,
         );
+        track_menu(hwnd, menu.0)
+    }
+}
+
+pub fn show_island_context_menu(
+    hwnd: HWND,
+    cfg: &MediaIslandConfig,
+    media: &MediaSnapshot,
+) -> Option<u32> {
+    unsafe {
+        let menu = OwnedHmenu(CreatePopupMenu());
+        if menu.0.is_null() {
+            return None;
+        }
+
+        let header = if media.has_track() {
+            let title: String = media.title.chars().take(34).collect();
+            let artist: String = media.artist.chars().take(24).collect();
+            if artist.is_empty() {
+                format!("SPOTIISLAND • {title}")
+            } else {
+                format!("{title} — {artist}")
+            }
+        } else if media.connected {
+            let src = if media.source_label.is_empty() {
+                "Spotify"
+            } else {
+                media.source_label.as_str()
+            };
+            format!("SPOTIISLAND • Đã kết nối ({src})")
+        } else {
+            "SPOTIISLAND • Đang chờ Spotify / Media".to_string()
+        };
+        append_disabled_header(menu.0, &header);
+        AppendMenuW(menu.0, MF_SEPARATOR, 0, null());
+
+        append_item(
+            menu.0,
+            CMD_ISLAND_PLACE_TOP,
+            "Chuyển lên đỉnh màn hình (Top Island)",
+            cfg.placement == MediaIslandPlacement::TopCenter,
+        );
+        append_item(
+            menu.0,
+            CMD_ISLAND_PLACE_DOCK,
+            "Đặt ngay kế bên Taskbar (Dock-Adjacent)",
+            cfg.placement == MediaIslandPlacement::DockAdjacent,
+        );
+        AppendMenuW(menu.0, MF_SEPARATOR, 0, null());
+        append_item(
+            menu.0,
+            CMD_ISLAND_SIDE_RIGHT,
+            "Kế bên Taskbar: Bên phải",
+            cfg.dock_side == MediaIslandSide::Right,
+        );
+        append_item(
+            menu.0,
+            CMD_ISLAND_SIDE_LEFT,
+            "Kế bên Taskbar: Bên trái",
+            cfg.dock_side == MediaIslandSide::Left,
+        );
+        AppendMenuW(menu.0, MF_SEPARATOR, 0, null());
+        append_item(
+            menu.0,
+            CMD_ISLAND_TOGGLE_LYRICS,
+            "Hiển thị lời bài hát đồng bộ (Lyrics)",
+            cfg.show_lyrics,
+        );
+        append_item(
+            menu.0,
+            CMD_ISLAND_TOGGLE_TRANSLATE,
+            "Dịch lời bài hát Tiếng Việt (A/文)",
+            cfg.translate_lyrics,
+        );
+        append_item(
+            menu.0,
+            CMD_ISLAND_TOGGLE_AUTO_SPOTIFY,
+            "Tự bật/tắt theo Spotify",
+            cfg.auto_show_with_spotify,
+        );
+        append_item(
+            menu.0,
+            CMD_ISLAND_TOGGLE_HIDE_SPOTIFY,
+            "Tự ẩn khi mở Spotify",
+            cfg.hide_when_spotify_visible,
+        );
+        append_item(
+            menu.0,
+            CMD_ISLAND_TOGGLE_HIDE_FULLSCREEN,
+            "Tự ẩn khi toàn màn hình (Fullscreen)",
+            cfg.hide_in_fullscreen,
+        );
+        AppendMenuW(menu.0, MF_SEPARATOR, 0, null());
+        append_item(
+            menu.0,
+            CMD_ISLAND_REPAIR_SPICETIFY,
+            "Cài / Sửa kết nối Spicetify Bridge",
+            false,
+        );
+        append_item(
+            menu.0,
+            CMD_ISLAND_INSTALL_SPICETIFY,
+            "Mở trình cài đặt Spicetify CLI...",
+            false,
+        );
+        append_item(
+            menu.0,
+            CMD_ISLAND_FOCUS_SPOTIFY,
+            "Mở / Đưa Spotify lên trước",
+            false,
+        );
+        append_item(
+            menu.0,
+            CMD_ISLAND_TOGGLE_ENABLED,
+            "Ẩn SPOTIISLAND",
+            false,
+        );
+
+        track_menu(hwnd, menu.0)
+    }
+}
+
+pub fn show_ram_cleaner_context_menu(
+    hwnd: HWND,
+    cfg: &RamCleanerConfig,
+    snap: &RamCleanerSnapshot,
+) -> Option<u32> {
+    unsafe {
+        let menu = OwnedHmenu(CreatePopupMenu());
+        if menu.0.is_null() {
+            return None;
+        }
+
+        const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+        const MB: f64 = 1024.0 * 1024.0;
+        let hdr = if snap.total_bytes > 0 {
+            let used_gb = snap.used_bytes as f64 / GB;
+            let total_gb = snap.total_bytes as f64 / GB;
+            format!(
+                "RAM {}% ({used_gb:.1}/{total_gb:.1} GB) • Đã chặn: {}",
+                snap.usage_pct.min(100),
+                snap.blocked_apps_count
+            )
+        } else {
+            format!(
+                "RAM {}% • Đã chặn: {}",
+                snap.usage_pct.min(100),
+                snap.blocked_apps_count
+            )
+        };
+        append_disabled_header(menu.0, &hdr);
+
+        if let Some(report) = &snap.last_report {
+            let freed_mb = report.freed_bytes as f64 / MB;
+            let freed_str = if freed_mb >= 1024.0 {
+                format!("{:.1} GB", freed_mb / 1024.0)
+            } else {
+                format!("{} MB", freed_mb.round() as u64)
+            };
+            let sub = format!(
+                "Lần dọn gần nhất: -{freed_str} ({} trim, {} tắt)",
+                report.trimmed_processes, report.killed_processes
+            );
+            append_disabled_header(menu.0, &sub);
+        }
+
+        AppendMenuW(menu.0, MF_SEPARATOR, 0, null());
+        append_item(
+            menu.0,
+            CMD_RAM_QUICK_OPTIMIZE,
+            "Quét & Tối ưu RAM ngay (EmptyWorkingSet)",
+            false,
+        );
+        append_item(
+            menu.0,
+            CMD_RAM_DEEP_OPTIMIZE,
+            "Tối ưu sâu & Đóng app ngầm ngốn RAM",
+            false,
+        );
+        append_item(
+            menu.0,
+            CMD_RAM_SCAN_ONLY,
+            "Quét phân tích lại tiến trình",
+            false,
+        );
+
+        AppendMenuW(menu.0, MF_SEPARATOR, 0, null());
+
+        // Top 8 process groups submenu
+        let top_menu = CreatePopupMenu();
+        if !top_menu.is_null() {
+            if snap.groups.is_empty() {
+                append_disabled_header(top_menu, "Đang quét danh sách tiến trình...");
+            } else {
+                for (idx, group) in snap.groups.iter().take(8).enumerate() {
+                    let mb = (group.ram_bytes as f64 / MB).round() as u64;
+                    let verdict_tag = match group.verdict {
+                        ProcessVerdict::RecommendedKill => "Nên dọn",
+                        ProcessVerdict::BackgroundOptional => "Chạy ngầm",
+                        ProcessVerdict::ActiveInUse => "Đang dùng",
+                        ProcessVerdict::SystemProtected => "Hệ thống",
+                    };
+                    let blocked_tag = if group.is_blocked { " • Đã chặn" } else { "" };
+                    let short_name: String = group.display_name.chars().take(26).collect();
+                    let label = format!("{short_name} — {mb} MB [{verdict_tag}{blocked_tag}]");
+
+                    let grp_menu = CreatePopupMenu();
+                    if !grp_menu.is_null() {
+                        let is_protected = group.verdict == ProcessVerdict::SystemProtected;
+                        let block_allowed = can_block_group(group);
+                        append_item_enabled(
+                            grp_menu,
+                            CMD_RAM_KILL_BASE + idx as u32,
+                            "Đóng ngay",
+                            false,
+                            !is_protected,
+                        );
+                        let block_label = if group.is_blocked {
+                            "Bỏ chặn chạy ngầm (WinCleanRS)"
+                        } else {
+                            "Chặn chạy ngầm (WinCleanRS 3-lớp)"
+                        };
+                        append_item_enabled(
+                            grp_menu,
+                            CMD_RAM_BLOCK_BASE + idx as u32,
+                            block_label,
+                            group.is_blocked,
+                            block_allowed || group.is_blocked,
+                        );
+                        let w_label = to_wide(&label);
+                        AppendMenuW(top_menu, MF_POPUP, grp_menu as usize, w_label.as_ptr());
+                    }
+                }
+            }
+            let title = to_wide("Top 8 tiến trình ngốn RAM");
+            AppendMenuW(menu.0, MF_POPUP, top_menu as usize, title.as_ptr());
+        }
+
+        // Auto-trim threshold submenu
+        let auto_menu = CreatePopupMenu();
+        if !auto_menu.is_null() {
+            append_item(
+                auto_menu,
+                CMD_RAM_AUTO_OFF,
+                "Tắt",
+                cfg.auto_trim_threshold_pct == 0,
+            );
+            append_item(
+                auto_menu,
+                CMD_RAM_AUTO_80,
+                "80%",
+                cfg.auto_trim_threshold_pct == 80,
+            );
+            append_item(
+                auto_menu,
+                CMD_RAM_AUTO_85,
+                "85%",
+                cfg.auto_trim_threshold_pct == 85,
+            );
+            append_item(
+                auto_menu,
+                CMD_RAM_AUTO_90,
+                "90%",
+                cfg.auto_trim_threshold_pct == 90,
+            );
+            let title = to_wide("Tự động tối ưu khi RAM vượt");
+            AppendMenuW(menu.0, MF_POPUP, auto_menu as usize, title.as_ptr());
+        }
+
+        append_item(
+            menu.0,
+            CMD_RAM_TOGGLE_BLOCKER,
+            "Đồng bộ chặn app ngầm (blocked_apps.json)",
+            cfg.enforce_blocked_apps,
+        );
+
+        AppendMenuW(menu.0, MF_SEPARATOR, 0, null());
+        append_item(menu.0, CMD_RAM_OPEN_APP, "Mở ứng dụng WinCleanRS.exe", false);
+        append_item(
+            menu.0,
+            CMD_RAM_TASKMGR,
+            "Quản lý tác vụ (Task Manager)",
+            false,
+        );
+        AppendMenuW(menu.0, MF_SEPARATOR, 0, null());
+        append_item(
+            menu.0,
+            CMD_RAM_HIDE_ICON,
+            "Ẩn nút Tối ưu RAM khỏi Dock",
+            false,
+        );
+
         track_menu(hwnd, menu.0)
     }
 }

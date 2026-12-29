@@ -1,3 +1,5 @@
+use crate::media::MediaIslandConfig;
+use crate::ram_cleaner::RamCleanerConfig;
 use crate::weather::WeatherUnit;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -143,6 +145,10 @@ pub struct DockConfig {
     #[serde(default = "default_true")]
     pub show_desktop_button: bool,
     #[serde(default)]
+    pub media_island: MediaIslandConfig,
+    #[serde(default)]
+    pub ram_cleaner: RamCleanerConfig,
+    #[serde(default)]
     pub pinned_apps: Vec<PinnedApp>,
 }
 
@@ -181,6 +187,8 @@ impl Default for DockConfig {
             weather_unit: WeatherUnit::Celsius,
             show_recycle_bin: true,
             show_desktop_button: true,
+            media_island: MediaIslandConfig::default(),
+            ram_cleaner: RamCleanerConfig::default(),
             pinned_apps: Vec::new(),
         }
     }
@@ -200,6 +208,8 @@ impl DockConfig {
         if self.weather_location.trim().is_empty() {
             self.weather_location = default_weather_location();
         }
+        self.media_island.clamp_values();
+        self.ram_cleaner.clamp_values();
     }
 }
 
@@ -540,6 +550,19 @@ mod tests {
         assert!(cfg.show_clock_widget);
         assert_eq!(cfg.weather_location, "auto");
         assert_eq!(cfg.weather_unit, WeatherUnit::Celsius);
+        assert!(cfg.media_island.enabled);
+        assert_eq!(
+            cfg.media_island.placement,
+            crate::media::MediaIslandPlacement::DockAdjacent
+        );
+        assert_eq!(
+            cfg.media_island.dock_side,
+            crate::media::MediaIslandSide::Right
+        );
+        assert_eq!(cfg.media_island.spicetify_port, 29741);
+        assert!(cfg.ram_cleaner.show_button);
+        assert_eq!(cfg.ram_cleaner.auto_trim_threshold_pct, 0);
+        assert!(cfg.ram_cleaner.enforce_blocked_apps);
     }
 
     #[test]
@@ -554,6 +577,16 @@ mod tests {
             pill_padding_y: 0.0,
             icon_spacing: 99.0,
             preview_hover_delay_ms: 20,
+            media_island: MediaIslandConfig {
+                top_margin: 999.0,
+                spicetify_port: 0,
+                ..MediaIslandConfig::default()
+            },
+            ram_cleaner: RamCleanerConfig {
+                show_button: true,
+                auto_trim_threshold_pct: 42,
+                enforce_blocked_apps: false,
+            },
             ..DockConfig::default()
         };
         cfg.clamp_values();
@@ -567,6 +600,9 @@ mod tests {
         assert_eq!(cfg.pill_padding_y, 4.0);
         assert_eq!(cfg.icon_spacing, 24.0);
         assert_eq!(cfg.preview_hover_delay_ms, 150);
+        assert_eq!(cfg.media_island.top_margin, 64.0);
+        assert_eq!(cfg.media_island.spicetify_port, 29741);
+        assert_eq!(cfg.ram_cleaner.auto_trim_threshold_pct, 60);
     }
 
     #[test]
